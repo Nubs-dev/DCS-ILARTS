@@ -1,6 +1,7 @@
 #include "ship_trace.h"
 
 #include "common.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -16,10 +17,10 @@
 namespace lsodiag {
 namespace {
 
-constexpr const char* kVerifiedTransport = kVerifiedBuild;
-// woShip::Position(double t) -> const wPosition3<float>&. (woShip::Parse +0x13C8C0 was tapped first: it
+// Each tap is gated on its module's own version being a supported build (dcs_build.h; these modules are not
+// fingerprinted by the compatibility check) and uses that build's address.
+// trShipPosition: woShip::Position(double t) -> const wPosition3<float>&. (woShip::Parse was tapped first: it
 // is never called for the carrier, run 03:19.)
-constexpr uintptr_t kParseRva = 0x13C980;
 // mov [rsp+8],rbx ; push rbp ; lea rbp,[rsp-57h] ; sub rsp,100h   (position independent, 18 bytes)
 constexpr unsigned char kExpect[18] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x55, 0x48, 0x8D, 0x6C,
                                        0x24, 0xA9, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00};
@@ -30,10 +31,9 @@ unsigned char* g_site = nullptr;
 unsigned char* g_tramp = nullptr;
 bool g_installed = false;
 
-// edObjects.dll viObjectShape::getObjectPosition() const -> osg::Matrixd (hidden return pointer): the
-// matrix the scene draws a shape object with. Rotation from the object's no-argument Position(),
-// position from a separate double getter.
-constexpr uintptr_t kDrawRva = 0x10340;
+// edObjects.dll edShapePosition: viObjectShape::getObjectPosition() const -> osg::Matrixd (hidden return pointer):
+// the matrix the scene draws a shape object with. Rotation from the object's no-argument Position(), position from a
+// separate double getter.
 // mov [rsp+8],rbx ; push rdi ; sub rsp,40h ; mov rax,[rcx-48h] ; lea rbx,[rcx-78h]   (18 bytes)
 constexpr unsigned char kDrawExpect[18] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC,
                                            0x40, 0x48, 0x8B, 0x41, 0xB8, 0x48, 0x8D, 0x59, 0x88};
@@ -129,9 +129,8 @@ void NoteCall(const void* ra, const double* r, double arg, int parent) {
     }
 }
 
-// Visualizer.dll +0x125B50 (out matrix, object, parent matrix or null, time): the object matrix Visualizer
+// Visualizer.dll visObjMatrix (out matrix, object, parent matrix or null, time): the object matrix Visualizer
 // builds when it hands objects to the scene (8 call sites).
-constexpr uintptr_t kMatRva = 0x125B50;
 // mov rax,rsp ; mov [rax+8],rbx ; mov [rax+10h],rsi ; mov [rax+18h],rdi   (15 bytes)
 constexpr unsigned char kMatExpect[15] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x10, 0x48, 0x89, 0x78, 0x18};
 using MatFn = double* (*)(double* out, void* obj, const double* parent, double time);
@@ -182,6 +181,14 @@ bool WriteAt(unsigned char* site, const unsigned char* bytes, size_t n) {
 }
 bool WriteSite(const unsigned char* bytes, size_t n) { return WriteAt(g_site, bytes, n); }
 
+// The supported build `mod` belongs to, or why not.
+const DcsBuild* BuildOf(HMODULE mod, const char* name, std::string* why) {
+    const std::string ver = FileVersion(ModulePath(mod));
+    const DcsBuild* b = FindBuild(ver);
+    if (!b) *why = std::string(name) + " is " + ver + ", only verified for " + SupportedBuilds();
+    return b;
+}
+
 void PutAbsJmp(unsigned char* at, const void* target) {  // jmp [rip+0] ; target (14 bytes)
     const unsigned char op[6] = {0xFF, 0x25, 0, 0, 0, 0};
     memcpy(at, op, 6);
@@ -194,11 +201,13 @@ std::string ShipTraceInstall() {
     if (g_installed) return "";
     HMODULE tr = GetModuleHandleW(L"Transport.dll");
     if (!tr) return "Transport.dll not loaded";
-    const std::string ver = FileVersion(ModulePath(tr));
-    if (ver != kVerifiedTransport) return "Transport.dll is " + ver + ", only verified for " + kVerifiedTransport;
-    unsigned char* site = reinterpret_cast<unsigned char*>(tr) + kParseRva;
+    std::string why;
+    const DcsBuild* b = BuildOf(tr, "Transport.dll", &why);
+    if (!b) return why;
+    unsigned char* site = reinterpret_cast<unsigned char*>(tr) + b->a.trShipPosition;
     unsigned char cur[sizeof(kExpect)];
-    if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kExpect, sizeof(cur)) != 0) return "Transport+0x13C980 is not the expected code";
+    if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kExpect, sizeof(cur)) != 0)
+        return At("Transport", b->a.trShipPosition) + " is not the expected code";
     g_site = site;
     if (!g_tramp) {
         unsigned char* mem = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -213,7 +222,7 @@ std::string ShipTraceInstall() {
     unsigned char nb[sizeof(kExpect)];
     PutAbsJmp(nb, reinterpret_cast<const void*>(&HookParse));
     for (size_t i = 14; i < sizeof(nb); ++i) nb[i] = 0x90;
-    if (!WriteSite(nb, sizeof(nb))) return "could not patch Transport+0x13C980";
+    if (!WriteSite(nb, sizeof(nb))) return "could not patch " + At("Transport", b->a.trShipPosition);
     g_installed = true;
     return "";
 }
@@ -222,11 +231,13 @@ std::string ShipDrawInstall() {
     if (g_drawInstalled) return "";
     HMODULE ed = GetModuleHandleW(L"edObjects.dll");
     if (!ed) return "edObjects.dll not loaded";
-    const std::string ver = FileVersion(ModulePath(ed));
-    if (ver != kVerifiedTransport) return "edObjects.dll is " + ver + ", only verified for " + kVerifiedTransport;
-    unsigned char* site = reinterpret_cast<unsigned char*>(ed) + kDrawRva;
+    std::string why;
+    const DcsBuild* b = BuildOf(ed, "edObjects.dll", &why);
+    if (!b) return why;
+    unsigned char* site = reinterpret_cast<unsigned char*>(ed) + b->a.edShapePosition;
     unsigned char cur[sizeof(kDrawExpect)];
-    if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kDrawExpect, sizeof(cur)) != 0) return "edObjects+0x10340 is not the expected code";
+    if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kDrawExpect, sizeof(cur)) != 0)
+        return At("edObjects", b->a.edShapePosition) + " is not the expected code";
     g_drawSite = site;
     if (!g_drawTramp) {
         unsigned char* mem = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -241,7 +252,7 @@ std::string ShipDrawInstall() {
     unsigned char nb[sizeof(kDrawExpect)];
     PutAbsJmp(nb, reinterpret_cast<const void*>(&HookDraw));
     for (size_t i = 14; i < sizeof(nb); ++i) nb[i] = 0x90;
-    if (!WriteAt(g_drawSite, nb, sizeof(nb))) return "could not patch edObjects+0x10340";
+    if (!WriteAt(g_drawSite, nb, sizeof(nb))) return "could not patch " + At("edObjects", b->a.edShapePosition);
     g_drawInstalled = true;
     return "";
 }
@@ -250,11 +261,13 @@ std::string ShipMatInstall() {
     if (g_matInstalled) return "";
     HMODULE vis = GetModuleHandleW(L"Visualizer.dll");
     if (!vis) return "Visualizer.dll not loaded";
-    const std::string ver = FileVersion(ModulePath(vis));
-    if (ver != kVerifiedTransport) return "Visualizer.dll is " + ver + ", only verified for " + kVerifiedTransport;
-    unsigned char* site = reinterpret_cast<unsigned char*>(vis) + kMatRva;
+    std::string why;
+    const DcsBuild* b = BuildOf(vis, "Visualizer.dll", &why);
+    if (!b) return why;
+    unsigned char* site = reinterpret_cast<unsigned char*>(vis) + b->a.visObjMatrix;
     unsigned char cur[sizeof(kMatExpect)];
-    if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kMatExpect, sizeof(cur)) != 0) return "Visualizer+0x125B50 is not the expected code";
+    if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kMatExpect, sizeof(cur)) != 0)
+        return At("Visualizer", b->a.visObjMatrix) + " is not the expected code";
     g_matSite = site;
     if (!g_matTramp) {
         unsigned char* mem = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -269,7 +282,7 @@ std::string ShipMatInstall() {
     unsigned char nb[sizeof(kMatExpect)];
     PutAbsJmp(nb, reinterpret_cast<const void*>(&HookMat));
     nb[14] = 0x90;
-    if (!WriteAt(g_matSite, nb, sizeof(nb))) return "could not patch Visualizer+0x125B50";
+    if (!WriteAt(g_matSite, nb, sizeof(nb))) return "could not patch " + At("Visualizer", b->a.visObjMatrix);
     g_matInstalled = true;
     return "";
 }

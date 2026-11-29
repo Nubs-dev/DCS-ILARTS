@@ -179,7 +179,7 @@ const SettingDef kSettings[] = {
     {L"Black box", L"blackbox", L"mishap_before", L"Before a mishap", L"number", L"60", 5, 1800, 5, L"s", L"", L"", false},
     {L"Black box", L"blackbox", L"mishap_after", L"After a mishap", L"number", L"15", 0, 120, 5, L"s", L"", L"", false},
     // streams: what they share, then each target ([stream] = 1, [stream2] ...; options of a multi field: its choices)
-    {L"Stream", L"stream", L"autostart", L"Start automatically", L"bool", L"0", 0, 0, 0, L"", L"", L"Once DCS is connected and a picture is ready", false},
+    {L"Stream", L"stream", L"autostart", L"Start streams automatically", L"bool", L"0", 0, 0, 0, L"", L"", L"Once DCS is connected and a picture is ready", false},
     {L"Stream", L"stream", L"bitrate_kbps", L"Bit rate", L"number", L"2500", 300, 20000, 100, L"kbit/s", L"", L"", true},
     {L"Stream", L"stream", L"composite_kbps", L"Composite bit rate", L"number", L"6000", 1000, 30000, 100, L"kbit/s", L"", L"1920 \x00D7 1080", false},
     {L"Stream", L"stream", L"audio", L"Silent audio track", L"bool", L"1", 0, 0, 0, L"", L"", L"Some services refuse video without audio", false},

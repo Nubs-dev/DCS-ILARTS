@@ -39,7 +39,7 @@ void DisableEngine(const char* what, DWORD code) {
 std::string ResolveRenderer(Renderer& r) {
     if (g_disabled) return "engine calls disabled after an earlier exception";
     const std::wstring exe = ModulePath(GetModuleHandleW(nullptr));
-    // bin-mt (desktop shortcut) vs bin (Start menu): in 2.9.31.29434 (as in 2.9.25) every module in bin-mt is
+    // bin-mt (desktop shortcut) vs bin (Start menu): in 2.9.31.29434 and 2.9.32.30490 (as in 2.9.25) every module in bin-mt is
     // byte-identical to bin (only DCS_updater.exe is missing), so the same verification applies. A
     // build where they differ is caught by the version / export / vtable checks below.
     (void)exe;

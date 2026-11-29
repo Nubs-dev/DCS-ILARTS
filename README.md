@@ -39,8 +39,9 @@ replay, a black box and live outputs to OBS, Discord and streaming services are 
 
 ## Requirements
 
-- DCS World **2.9.31.29434** with the **Supercarrier** module. ILARTS checks the DCS version at each mission start
-  and switches itself off on a version it does not know. DCS continues to operate normally.
+- DCS World **2.9.32.30490** or **2.9.31.29434** with the **Supercarrier** module. ILARTS checks the DCS version at
+  each mission start and uses what it knows of that version. On a version it does not know, it runs only if the
+  parts of DCS it depends on are unchanged, and otherwise switches itself off. DCS continues to operate normally.
 - Windows 10 or 11, 64-bit. Virtual webcams need Windows 11.
 - The Microsoft Edge WebView2 Runtime. ILARTS's window is built on it. Windows 11 and an up-to-date Windows 10
   already have it. Without it, ILARTS does not open: it says the runtime is missing and offers Microsoft's

@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 #include "lso_camera.h"
 #include "plat_cam.h"
@@ -18,13 +19,11 @@
 namespace lsodiag {
 namespace {
 
-constexpr uintptr_t kSiteRva = 0xCEE14;     // test al,40h ; je +0xCEF23   (8 bytes), inside +0xCEDE0
-constexpr uintptr_t kContRva = 0xCEE1C;     // the call-count throttle for flag 0x40 objects
-constexpr uintptr_t kRefreshRva = 0xCEF23;  // the refresh: mov rax,[rsi+10h] ... call +0x125B50 ...
-constexpr uintptr_t kMatrixFnRva = 0x125B50;   // object matrix (out, object, parent or null, time)
+// Visualizer.dll (dcs_build.h): visHullSite = test al,40h ; je visHullRefresh (8 bytes) inside visHullFn, then the
+// call-count throttle for flag 0x40 objects; visHullRefresh = mov rax,[rsi+10h] ... call visObjMatrix ...
 constexpr uintptr_t kFrameTimeOffset = 0x1D0;  // double in the Visualizer object ctx[2]: this frame's time
 constexpr unsigned char kExpect[] = {0xA8, 0x40,                          // test al,40h
-                                     0x0F, 0x84, 0x07, 0x01, 0x00, 0x00,  // je +0xCEF23
+                                     0x0F, 0x84, 0x07, 0x01, 0x00, 0x00,  // je visHullRefresh (same function)
                                      0xF2, 0x0F, 0x10, 0x47, 0x38};       // movsd xmm0,[rdi+38h]
 constexpr size_t kPatchBytes = 8;
 constexpr double kNearMetres = 3000.0;      // objects this close to the PLAT camera are refreshed every frame
@@ -32,6 +31,7 @@ constexpr double kNearMetres = 3000.0;      // objects this close to the PLAT ca
 using MatrixFn = double* (*)(double* out, void* obj, const double* parent, double time);
 
 unsigned char* g_site = nullptr;
+unsigned char g_orig[kPatchBytes] = {};   // the site's bytes before the patch
 unsigned char* g_stub = nullptr;
 MatrixFn g_matrix = nullptr;
 bool g_installed = false;
@@ -55,7 +55,7 @@ long long g_noCam = 0;     // no fresh PLAT camera position
 
 // Called by the stub for every existing entry handed to the scene. Non-zero = refresh now (the force
 // byte has been set); zero = DCS's own decision.
-// ctx = { search descriptor, &object, Visualizer object, &force byte, ... } as built by +0x128950.
+// ctx = { search descriptor, &object, Visualizer object, &force byte, ... } as built by the per-view hand-off.
 unsigned char HullRefreshWanted(void** ctx, void* entry, unsigned /*flags*/) {
     ++g_calls;
     double cam[3], age = 0, synth[16];
@@ -121,18 +121,21 @@ std::string HullRefreshInstall() {
     if (!CompatOk()) return CompatWhy();
     unsigned char* base = reinterpret_cast<unsigned char*>(vis);
     unsigned char cur[sizeof(kExpect)];
-    if (!SafeRead(base + kSiteRva, cur, sizeof(cur)) || memcmp(cur, kExpect, sizeof(cur)) != 0)
-        return "Visualizer+0xCEE14 is not the expected code";
-    // +0x125B50 must still start the way it did when its signature was read (ship_trace.cpp checks the
+    int32_t je = 0;
+    if (!SafeRead(base + Addr().visHullSite, cur, sizeof(cur)) || !CodeMatches(base + Addr().visHullSite, kExpect, sizeof(kExpect), {4}) ||
+        (memcpy(&je, cur + 4, 4), base + Addr().visHullSite + 8 + je != base + Addr().visHullRefresh))
+        return At("Visualizer", Addr().visHullSite) + " is not the expected code";
+    // visObjMatrix must still start the way it did when its signature was read (ship_trace.cpp checks the
     // same bytes): mov rax,rsp ; mov [rax+8],rbx ; mov [rax+10h],rsi ; mov [rax+18h],rdi - or a jump if
     // the trace tap is installed.
     unsigned char head[3];
-    if (!SafeRead(base + kMatrixFnRva, head, sizeof(head))) return "Visualizer+0x125B50 not readable";
+    if (!SafeRead(base + Addr().visObjMatrix, head, sizeof(head))) return At("Visualizer", Addr().visObjMatrix) + " not readable";
     const bool plain = head[0] == 0x48 && head[1] == 0x8B && head[2] == 0xC4;
     const bool tapped = head[0] == 0xFF || head[0] == 0xE9;
-    if (!plain && !tapped) return "Visualizer+0x125B50 is not the expected code";
-    g_matrix = reinterpret_cast<MatrixFn>(base + kMatrixFnRva);
-    g_site = base + kSiteRva;
+    if (!plain && !tapped) return At("Visualizer", Addr().visObjMatrix) + " is not the expected code";
+    g_matrix = reinterpret_cast<MatrixFn>(base + Addr().visObjMatrix);
+    g_site = base + Addr().visHullSite;
+    memcpy(g_orig, cur, kPatchBytes);
     if (!g_stub) {
         unsigned char* mem = AllocNear(g_site, 128);
         if (!mem) return "no memory near Visualizer.dll";
@@ -164,10 +167,10 @@ std::string HullRefreshInstall() {
         put({0xA8, 0x40});                    // test al,40h         (DCS's own test)
         put({0x74, 0x00});                    // jz refresh
         const size_t jzRefresh = n;
-        movRax(reinterpret_cast<uint64_t>(base + kContRva));
+        movRax(reinterpret_cast<uint64_t>(base + (Addr().visHullSite + 8)));
         put({0xFF, 0xE0});                    // jmp rax             (call-count throttle)
         const size_t refresh = n;
-        movRax(reinterpret_cast<uint64_t>(base + kRefreshRva));
+        movRax(reinterpret_cast<uint64_t>(base + Addr().visHullRefresh));
         put({0xFF, 0xE0});                    // jmp rax
         code[jnzRefresh - 1] = static_cast<unsigned char>(refresh - jnzRefresh);
         code[jzRefresh - 1] = static_cast<unsigned char>(refresh - jzRefresh);
@@ -183,16 +186,16 @@ std::string HullRefreshInstall() {
     unsigned char nb[kPatchBytes] = {0xE9, 0, 0, 0, 0, 0x0F, 0x1F, 0x00};  // jmp stub ; nop (3 bytes)
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(nb + 1, &r32, 4);
-    if (!WriteSite(nb)) return "could not patch Visualizer+0xCEE14";
+    if (!WriteSite(nb)) return "could not patch " + At("Visualizer", Addr().visHullSite);
     g_installed = true;
-    Log("HULLREFRESH installed: Visualizer+0xCEE14 -> stub %p (DCS's own flow while disabled)", g_stub);
+    Log("HULLREFRESH installed: %s -> stub %p (DCS's own flow while disabled)", At("Visualizer", Addr().visHullSite).c_str(), g_stub);
     return "";
 }
 
 void HullRefreshRemove() {
     g_enabled = 0;
     if (!g_installed) return;
-    if (WriteSite(kExpect)) g_installed = false;
+    if (WriteSite(g_orig)) g_installed = false;
 }
 
 void HullRefreshEnable(bool on) { g_enabled = on ? 1 : 0; }

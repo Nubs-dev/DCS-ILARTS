@@ -15,6 +15,7 @@
 //
 //   night_sky_test.exe ["C:\Program Files\Eagle Dynamics\DCS World"]
 #include "../src/night_sky.h"
+#include "../src/dcs_build.h"
 
 #include <windows.h>
 
@@ -588,11 +589,19 @@ void TestRealDll(const std::wstring& dcs) {
         return;
     }
     auto base = reinterpret_cast<unsigned char*>(sr);
+    // The addresses of the installed build (the compatibility check picks it in DCS).
+    const DcsBuild* build = FindBuild(ModuleVersion(sr));
+    printf("  %s\n", ModuleVersion(sr).c_str());
+    CHECK(build != nullptr);
+    if (!build) return;
+    SelectBuild(build);
+    const DcsAddrs& A = build->a;
+    const uintptr_t kStars = A.spCallStars, kLayer = A.spCallLayer, kSlot = A.spBodiesVtbl + 8, kDraw = A.spStarDraw;
     // Every virtual call in StarMaterial::draw (+0x87D0 .. +0x8C00: call [rax+disp8] FF 50 xx, call [rax+disp32]
     // FF 90 xxxxxxxx) must be inside the stand-in effect's vtable (1.1.0.1 crashed on slot 37 with 32 slots).
     {
         int maxSlot = -1, calls = 0;
-        for (size_t o = 0x87D0; o + 6 < 0x8C00; ++o) {
+        for (size_t o = kDraw; o + 6 < kDraw + 0x430; ++o) {
             const unsigned char* b = base + o;
             if (b[0] != 0xFF) continue;
             int disp = -1;
@@ -607,18 +616,18 @@ void TestRealDll(const std::wstring& dcs) {
         CHECK(calls >= 10 && maxSlot >= 37 && maxSlot < kStarEffectSlots);
     }
     unsigned char before[2][16], vt[8];
-    memcpy(before[0], base + 0x6930, 16);
-    memcpy(before[1], base + 0x69A0, 16);
-    memcpy(vt, base + 0xC500, 8);
+    memcpy(before[0], base + (kStars - 1), 16);
+    memcpy(before[1], base + (kLayer - 5), 16);
+    memcpy(vt, base + kSlot, 8);
     for (int mission = 0; mission < 2; ++mission) {
         const std::string why = NightSkyInstall();
         printf("  install: %s\n", why.empty() ? "ok" : why.c_str());
         CHECK(why.empty());
         if (!why.empty()) break;
         void* slot = nullptr;
-        memcpy(&slot, base + 0xC500, 8);
+        memcpy(&slot, base + kSlot, 8);
         CHECK(slot == NightSkyTestRenderWrap());
-        for (uintptr_t site : {uintptr_t(0x6931), uintptr_t(0x69A5)}) {
+        for (uintptr_t site : {kStars, kLayer}) {
             CHECK(base[site] == 0xE8);
             int32_t rel = 0;
             memcpy(&rel, base + site + 1, 4);
@@ -629,36 +638,36 @@ void TestRealDll(const std::wstring& dcs) {
             CHECK(reinterpret_cast<void*>(target) == NightSkyTestStarWrap());
         }
         // the bytes around the call sites are unchanged
-        CHECK(memcmp(base + 0x6930, before[0], 1) == 0 && memcmp(base + 0x6936, before[0] + 6, 10) == 0);
-        CHECK(memcmp(base + 0x69A0, before[1], 5) == 0 && memcmp(base + 0x69AA, before[1] + 10, 6) == 0);
+        CHECK(memcmp(base + (kStars - 1), before[0], 1) == 0 && memcmp(base + (kStars + 5), before[0] + 6, 10) == 0);
+        CHECK(memcmp(base + (kLayer - 5), before[1], 5) == 0 && memcmp(base + (kLayer + 5), before[1] + 10, 6) == 0);
         NightSkyRemove();
-        CHECK(memcmp(base + 0x6930, before[0], 16) == 0);
-        CHECK(memcmp(base + 0x69A0, before[1], 16) == 0);
-        CHECK(memcmp(base + 0xC500, vt, 8) == 0);
+        CHECK(memcmp(base + (kStars - 1), before[0], 16) == 0);
+        CHECK(memcmp(base + (kLayer - 5), before[1], 16) == 0);
+        CHECK(memcmp(base + kSlot, vt, 8) == 0);
     }
     // what the filter relies on in StarMaterial::draw (also compat fingerprints): uScale = powf(1 / obj+0x5C, 0.8),
     // the star count (+0x10 - +0x08) / 20, pixelSize through effect vtable +0xA8 with handle +0x128, the effect
     // at +0x20, the material 0x138 bytes
     {
         const unsigned char uscale[] = {0x0F, 0x28, 0xC6, 0xF3, 0x41, 0x0F, 0x5E, 0x47, 0x5C};   // +0x88D3
-        CHECK(memcmp(base + 0x88D3, uscale, sizeof(uscale)) == 0);
+        CHECK(memcmp(base + (kDraw + 0x103), uscale, sizeof(uscale)) == 0);
         const unsigned char count[] = {0x48, 0x8B, 0x4F, 0x10, 0x48, 0x2B, 0x4F, 0x08};   // +0x8BB8
-        CHECK(memcmp(base + 0x8BB8, count, sizeof(count)) == 0);
+        CHECK(memcmp(base + (kDraw + 0x3E8), count, sizeof(count)) == 0);
         const unsigned char pix[] = {0x48, 0x8B, 0x97, 0x28, 0x01, 0x00, 0x00, 0xFF, 0x90, 0xA8, 0x00, 0x00, 0x00};   // +0x8A46
-        CHECK(memcmp(base + 0x8A46, pix, sizeof(pix)) == 0);
+        CHECK(memcmp(base + (kDraw + 0x276), pix, sizeof(pix)) == 0);
         const unsigned char size[] = {0xB9, 0x38, 0x01, 0x00, 0x00};   // +0x57F7 mov ecx,138h
-        CHECK(memcmp(base + 0x57F7, size, sizeof(size)) == 0);
+        CHECK(memcmp(base + (A.spMatSize + 7), size, sizeof(size)) == 0);
     }
     // refused on unexpected code
     DWORD old = 0;
-    VirtualProtect(base + 0x6931, 1, PAGE_EXECUTE_READWRITE, &old);
-    base[0x6931] = 0x90;
+    VirtualProtect(base + kStars, 1, PAGE_EXECUTE_READWRITE, &old);
+    base[kStars] = 0x90;
     const std::string why = NightSkyInstall();
     printf("  install on changed code: %s\n", why.c_str());
     CHECK(!why.empty());
-    CHECK(memcmp(base + 0xC500, vt, 8) == 0);
-    base[0x6931] = 0xE8;
-    VirtualProtect(base + 0x6931, 1, old, &old);
+    CHECK(memcmp(base + kSlot, vt, 8) == 0);
+    base[kStars] = 0xE8;
+    VirtualProtect(base + kStars, 1, old, &old);
     FreeLibrary(sr);
 }
 

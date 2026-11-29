@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -26,9 +27,8 @@ constexpr double kPitchDeg = 3.6;
 constexpr double kFov = 0.296706;          // DCS camera +0x10 (rad, vertical)
 constexpr double kAspect = 4.0 / 3.0;      // DCS camera +0x18
 
-constexpr uintptr_t kMatrixFnRva = 0x125B50;   // object matrix (out, object, parent or null, time)
+// Visualizer.dll (dcs_build.h): visObjMatrix (out, object, parent or null, time); visFrameTime (global, fallback).
 constexpr uintptr_t kFrameTimeOffset = 0x1D0;  // double in the Visualizer object: this frame's time
-constexpr uintptr_t kFrameTimeRva = 0x2E1778;  // Visualizer global, same value (fallback)
 constexpr double kBindMetres = 300.0;          // scene object must be this close to the chosen carrier
 constexpr ULONGLONG kSeenMs = 2000;            // scene object handed off within this time = alive
 
@@ -107,7 +107,7 @@ bool SehMatrix(void* obj, double time, double* out) {
 double FrameTime() {
     double t = 0;
     if (g.visObj && SafeRead(static_cast<const char*>(g.visObj) + kFrameTimeOffset, &t, sizeof(t))) return t;
-    if (g.vis) SafeRead(reinterpret_cast<const char*>(g.vis) + kFrameTimeRva, &t, sizeof(t));
+    if (g.vis) SafeRead(reinterpret_cast<const char*>(g.vis) + Addr().visFrameTime, &t, sizeof(t));
     return t;
 }
 
@@ -241,12 +241,12 @@ std::string PlatCamEnable(bool on) {
     if (!vis) return "Visualizer.dll not loaded";
     if (!CompatOk()) return CompatWhy();
     unsigned char head[3];
-    if (!SafeRead(reinterpret_cast<const char*>(vis) + kMatrixFnRva, head, sizeof(head))) return "Visualizer+0x125B50 not readable";
+    if (!SafeRead(reinterpret_cast<const char*>(vis) + Addr().visObjMatrix, head, sizeof(head))) return At("Visualizer", Addr().visObjMatrix) + " not readable";
     const bool plain = head[0] == 0x48 && head[1] == 0x8B && head[2] == 0xC4;
     const bool tapped = head[0] == 0xFF || head[0] == 0xE9;
-    if (!plain && !tapped) return "Visualizer+0x125B50 is not the expected code";
+    if (!plain && !tapped) return At("Visualizer", Addr().visObjMatrix) + " is not the expected code";
     g.vis = vis;
-    g.matrix = reinterpret_cast<MatrixFn>(reinterpret_cast<char*>(vis) + kMatrixFnRva);
+    g.matrix = reinterpret_cast<MatrixFn>(reinterpret_cast<char*>(vis) + Addr().visObjMatrix);
     g_vtbl[0] = reinterpret_cast<const void*>(&CamDtor);
     g_vtbl[1] = reinterpret_cast<const void*>(&CamMatrix);
     g_vtbl[2] = reinterpret_cast<const void*>(&CamFov);

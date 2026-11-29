@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 #include "extra_cams.h"
 #include "night_sky.h"
@@ -18,13 +19,11 @@
 namespace lsodiag {
 namespace {
 
-// Visualizer.dll 2.9.31.29434 (same file in bin and bin-mt). See rain.h and docs/FINDINGS.md.
-constexpr uintptr_t kVtblRva = 0x23BBD0;      // the precipitation renderable's vtable (built in the provider's
-                                              // collectRenderables +0xC9900, at +0xC9B11 / +0xC9B7F)
-constexpr uintptr_t kSlotRva = 0x23BBD8;      // its slot 1: the per-view call
-constexpr uintptr_t kSlot0Fn = 0xA3C60;       // slot 0 (destructor), checked as a sanity test
-constexpr uintptr_t kDrawRva = 0xC9C60;       // the per-view call (this, SceneRenderContext*)
-constexpr uintptr_t kIatRainDraw = 0x22E0B8;  // Visualizer's import of Rain::draw (the call at +0xC9D39)
+// Visualizer.dll (same file in bin and bin-mt; addresses in dcs_build.h, numbers in comments are 2.9.31.29434's). See
+// rain.h and docs/FINDINGS.md. visRainVtbl: the precipitation renderable's vtable (built in the provider's
+// collectRenderables visProvCollect, +0xC9900, at +0xC9B11 / +0xC9B7F); slot 0 visRainSlot0 (destructor, checked as a
+// sanity test), slot 1 visRainDraw (the per-view call: this, SceneRenderContext*); visRainDrawIat: Visualizer's
+// import of Rain::draw (the call at kDrawCodeDrawCall).
 constexpr const char* kRainDrawName = "?draw@Rain@Effects@@QEAAXMMMAEBVVec3d@osg@@AEBVVec3f@4@AEBVMatrixf@4@2_N@Z";
 // The whole per-view call (+0xC9C60 .. +0xC9D5B, no relocations): rbx = this, rdi = the context;
 // Rain::collectInstances([this+0x10], ctx+0x308 camera, ctx+0x32C origin, ctx+0x184 V*P), then
@@ -46,43 +45,47 @@ constexpr unsigned char kDrawCode[] = {
     0x48, 0x8B, 0x6C, 0x24, 0x78, 0x48, 0x8B, 0xB4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x50, 0x41, 0x5F,
     0x41, 0x5E, 0x5F, 0xC3};
 static_assert(sizeof(kDrawCode) == 0xFB, "the whole per-view call");
+// Its displacements (imports, strings and the profiler calls): compared by target where it matters.
+#define RAIN_DRAW_REL {66, 89, 101, 106, 118, 130, 135, 142, 154, 159, 219}
+constexpr size_t kDrawCodeDrawCall = 219;   // call [rip+X]: X -> visRainDrawIat
 
 // Effects2.dll 2.9.31.29434: what the wrapper relies on in Rain::draw / Rain::update.
 struct CodeCheck {
-    uintptr_t rva;
+    uintptr_t DcsAddrs::*rva;
     const unsigned char* bytes;
     size_t size;
     const char* what;
+    size_t rel[2];   // displacements of calls into other functions (0 = none)
 };
-// Rain::draw (+0x52E0, exported): update(+0x75A0) with the camera, origin, first matrix and the mark, then the
-// private draw (+0x50E0).
+// Rain::draw (fxRainDraw, +0x52E0, exported): update(fxUpdate, +0x75A0) with the camera, origin, first matrix and the
+// mark, then the private draw (+0x50E0).
 constexpr unsigned char kEffDraw[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x0F, 0xB6, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00,
                                       0x48, 0x8B, 0xD9, 0x88, 0x44, 0x24, 0x38, 0x48, 0x8B, 0x84, 0x24, 0x80, 0x00, 0x00,
                                       0x00, 0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x8B, 0x44, 0x24, 0x78, 0x48, 0x89, 0x44,
                                       0x24, 0x28, 0x48, 0x8B, 0x44, 0x24, 0x70, 0x48, 0x89, 0x44, 0x24, 0x20, 0xE8, 0x85,
                                       0x22, 0x00, 0x00, 0x48, 0x8B, 0xCB, 0x48, 0x83, 0xC4, 0x40, 0x5B, 0xE9, 0xB8, 0xFD,
                                       0xFF, 0xFF};
-// update +0x75EC: test eax,eax / jne skip / cmp [rsp+0D8h],al / je skip: without the mark, no time step, no
+constexpr size_t kEffDrawUpdateCall = 55;   // call fxUpdate (checked by target); +68: jmp to the private draw
+// update fxMark (+0x75EC): test eax,eax / jne skip / cmp [rsp+0D8h],al / je skip: without the mark, no time step, no
 // cameraVel and no simulation.
 constexpr unsigned char kEffMark[] = {0x85, 0xC0, 0x0F, 0x85, 0x2A, 0x04, 0x00, 0x00, 0x38, 0x84, 0x24,
                                       0xD8, 0x00, 0x00, 0x00, 0x0F, 0x84, 0x1D, 0x04, 0x00, 0x00};
-// update +0x79E5: cameraVel = (camera - stored) / dT into +0x150 / +0x158, the camera stored at +0x110..+0x120.
+// update fxVel (+0x79E5): cameraVel = (camera - stored) / dT into +0x150 / +0x158, the camera stored at +0x110..+0x120.
 constexpr unsigned char kEffVel[] = {0xF2, 0x0F, 0x11, 0xA3, 0x50, 0x01, 0x00, 0x00, 0x66, 0x0F, 0x5A, 0xD1, 0xF3, 0x0F, 0x11,
                                      0x93, 0x58, 0x01, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0xBB, 0x10, 0x01, 0x00, 0x00, 0xF2, 0x0F,
                                      0x11, 0xB3, 0x18, 0x01, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0xAB, 0x20, 0x01, 0x00, 0x00};
-// update +0x7A1E: the constant buffer is this+0x130 (lea rdx,[rbx+130h]) ...
+// update fxCb (+0x7A1E): the constant buffer is this+0x130 (lea rdx,[rbx+130h]) ...
 constexpr unsigned char kEffCb[] = {0x48, 0x8B, 0x8C, 0x24, 0xC8, 0x00, 0x00, 0x00, 0x48, 0x8D,
                                     0x93, 0x30, 0x01, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x43, 0x18};
-// ... +0x7A98: uploaded through [this+0x328] vt[2] with 0xA0 bytes, every draw.
+// ... fxCbUpload (+0x7A98): uploaded through [this+0x328] vt[2] with 0xA0 bytes, every draw.
 constexpr unsigned char kEffCbUpload[] = {0x48, 0x8B, 0x8B, 0x28, 0x03, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x0C,
                                           0x48, 0x8B, 0x01, 0x41, 0xB8, 0xA0, 0x00, 0x00, 0x00, 0xFF, 0x50, 0x10};
-constexpr uintptr_t kEffDrawRva = 0x52E0;
 const CodeCheck kEffChecks[] = {
-    {kEffDrawRva, kEffDraw, sizeof(kEffDraw), "Rain::draw"},
-    {0x75EC, kEffMark, sizeof(kEffMark), "Rain::update's update mark test"},
-    {0x79E5, kEffVel, sizeof(kEffVel), "Rain::update's cameraVel store"},
-    {0x7A1E, kEffCb, sizeof(kEffCb), "Rain::update's constant buffer"},
-    {0x7A98, kEffCbUpload, sizeof(kEffCbUpload), "Rain::update's constant buffer upload"},
+    {&DcsAddrs::fxRainDraw, kEffDraw, sizeof(kEffDraw), "Rain::draw", {kEffDrawUpdateCall, 68}},
+    {&DcsAddrs::fxMark, kEffMark, sizeof(kEffMark), "Rain::update's update mark test", {}},
+    {&DcsAddrs::fxVel, kEffVel, sizeof(kEffVel), "Rain::update's cameraVel store", {}},
+    {&DcsAddrs::fxCb, kEffCb, sizeof(kEffCb), "Rain::update's constant buffer", {}},
+    {&DcsAddrs::fxCbUpload, kEffCbUpload, sizeof(kEffCbUpload), "Rain::update's constant buffer upload", {}},
 };
 
 // SceneRenderContext: +0x308 camera (Vec3d, world).
@@ -95,22 +98,24 @@ constexpr size_t kRendSize = 0x28, kRendRain = 0x10, kRendPower = 0x18, kRendMar
 // +0xC98B0 inits the provider's +0x08 with 0 and +0x10 with 1); +0xA8 the effect time of the last update (double);
 // +0x150 cameraVel (float3, in the constant buffer at +0x130).
 constexpr size_t kRainCentre = 0x18, kRainType = 0x94, kRainTime = 0xA8, kRainCamVel = 0x150;
-// Rain::init +0x5740: mov [rcx+94h],ebx (the type argument).
+// Rain::init fxInitType (+0x5740): mov [rcx+94h],ebx (the type argument).
 constexpr unsigned char kEffInitType[] = {0x89, 0x99, 0x94, 0x00, 0x00, 0x00};
-// Visualizer +0xC98B0: the provider's rain object (+0x08) gets type 0, its snow object (+0x10) type 1.
+// Visualizer visProvInit (+0xC98B6): the provider's rain object (+0x08) gets type 0, its snow object (+0x10) type 1
+// (the displacement at 15: Rain::init's import).
 constexpr unsigned char kVisInitTypes[] = {0x48, 0x8B, 0xD9, 0x33, 0xD2, 0x48, 0x8B, 0x49, 0x08, 0x48, 0x8B, 0x49, 0x08,
                                            0xFF, 0x15, 0xDF, 0x47, 0x16, 0x00, 0x48, 0x8B, 0x4B, 0x08, 0xBA, 0x01,
                                            0x00, 0x00, 0x00, 0x48, 0x8B, 0x49, 0x10};
 
 // ---- the carrier's rain while DCS draws none (docs/FINDINGS.md "rain in ILARTS's views while you are in snow") ----
-// The provider's vtable (+0x23BB88): slot 0 +0xC97C0, slot 1 collectRenderables +0xC9900 (this = the provider, its
+// The provider's vtable visProvVtbl (+0x23BB88): slot 0 visProvSlot0, slot 1 collectRenderables visProvCollect (this =
+// the provider, its
 // +0x08 the rain object, +0x10 the snow object). collectRenderables gives a collection a rain renderable only when
 // power x share is above a threshold (and the cells are in view), so with your camera in pure snow (share 0) no view
 // gets one: DCS neither draws nor simulates its rain object.
-constexpr uintptr_t kProvVtblRva = 0x23BB88, kProvSlotRva = 0x23BB90, kProvSlot0Fn = 0xC97C0, kCollectRva = 0xC9900;
 constexpr size_t kProvRain = 0x08;
 constexpr size_t kRainStored = 0x110;   // Rain::update's stored camera (3 doubles), for the next cameraVel
-// collectRenderables' entry up to mov r15,rcx (the provider), and its two Rain::collectInstances calls with the
+// collectRenderables' entry up to mov r15,rcx (the provider; the displacement at 17: the security cookie), and its
+// two Rain::collectInstances calls (visProvRainCall / visProvSnowCall, the import's displacement at 15) with the
 // provider's rain (+0x08) and snow (+0x10) objects.
 constexpr unsigned char kCollectEntry[] = {0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xE0, 0x00,
                                            0x00, 0x00, 0x48, 0x8B, 0x05, 0xAB, 0xAA, 0x1D, 0x00, 0x48, 0x33, 0xC4,
@@ -125,8 +130,8 @@ constexpr double kRainGoneSec = 0.25;       // no view drew DCS's rain object fo
 constexpr double kMarkerStaleSec = 0.3;     // the view that runs the rain simulation, given up after this
 
 // ---- far views: the cloud volume lookup (docs/FINDINGS.md "Rain and cloud shadows in the far views") ----
-// GraphicsCore.dll 2.9.31.29434. ContextBase keeps a stack of 0xBD8-byte blocks (array pointer at +0x11D578, current
-// index at +0x11D518). The per-view constant buffer cPerView (0x970 bytes, register b7) is block +0x268, so
+// GraphicsCore.dll (2.9.31.29434 numbers). ContextBase keeps a stack of 0xBD8-byte blocks (array pointer gcArray,
+// +0x11D578, current index gcIndex, +0x11D518). The per-view constant buffer cPerView (0x970 bytes, register b7) is block +0x268, so
 // gCloudVolumeScale / gCloudVolumeOffset (cPerView +0x6B0 / +0x6C0) are block +0x918 / +0x928. The exported
 // setCloudVolumeTransform writes them (its only caller: SceneRenderer's pass binder +0x1EE46, with enlight's per-frame
 // values, right before it binds the pass's view); the exported updateBuffers fills the rest of the block from the
@@ -134,19 +139,18 @@ constexpr double kMarkerStaleSec = 0.3;     // the view that runs the rain simul
 // GraphicsVista's and enlight's imports.
 constexpr const char* kGcUpdateName = "?updateBuffers@ContextBase@GraphicsCore@@QEAAXH@Z";
 constexpr const char* kGcSetCloudName = "?setCloudVolumeTransform@ContextBase@GraphicsCore@@QEAAXAEBVVec3f@osg@@0@Z";
-constexpr uintptr_t kGcUpdateRva = 0x18BD0, kGcSetCloudRva = 0x189D0;
-constexpr uintptr_t kGcIndexRva = 0x11D518, kGcArrayRva = 0x11D578;
 constexpr size_t kBlockStride = 0xBD8, kBlockScale = 0x918, kBlockOffset = 0x928;
 constexpr unsigned kMaxStack = 64;              // sanity limit for the stack index
 constexpr size_t kCbCam = 0x08, kCbOrigin = 0x2C, kCbRead = 0x38;   // ContextBase: bound camera (Vec3d), origin
-// setCloudVolumeTransform (whole function): offset -> block +0x928, scale -> block +0x918 at [+0x11D578] +
-// [+0x11D518] * 0xBD8.
+// setCloudVolumeTransform (gcSetCloud, whole function): offset -> block +0x928, scale -> block +0x918 at [gcArray] +
+// [gcIndex] * 0xBD8 (displacements at 7: gcIndex, 21: gcArray, checked by target).
 constexpr unsigned char kGcSetCloud[] = {
     0xF2, 0x41, 0x0F, 0x10, 0x00, 0x8B, 0x05, 0x3D, 0x4B, 0x10, 0x00, 0x4C, 0x69, 0xC8, 0xD8, 0x0B, 0x00, 0x00, 0x4C,
     0x03, 0x0D, 0x8F, 0x4B, 0x10, 0x00, 0xF2, 0x41, 0x0F, 0x11, 0x81, 0x28, 0x09, 0x00, 0x00, 0x41, 0x8B, 0x40, 0x08,
     0x41, 0x89, 0x81, 0x30, 0x09, 0x00, 0x00, 0xF2, 0x0F, 0x10, 0x02, 0xF2, 0x41, 0x0F, 0x11, 0x81, 0x18, 0x09, 0x00,
     0x00, 0x8B, 0x42, 0x08, 0x41, 0x89, 0x81, 0x20, 0x09, 0x00, 0x00, 0xC3};
-// updateBuffers +0x18BE9: the same block (array +0x11D578, index +0x11D518, stride 0xBD8), cPerView at +0x268.
+// updateBuffers gcUpdEntry (+0x18BE9): the same block (array gcArray at 3, index gcIndex at 79, stride 0xBD8), cPerView
+// at +0x268.
 constexpr unsigned char kGcUpdEntry[] = {
     0x48, 0x8B, 0x2D, 0x88, 0x49, 0x10, 0x00, 0x44, 0x8B, 0xF2, 0x0F, 0x10, 0x81, 0xB4, 0x00, 0x00, 0x00, 0x48, 0x8B,
     0xF1, 0x0F, 0x29, 0x70, 0xB8, 0x0F, 0x29, 0x78, 0xA8, 0x48, 0x8D, 0xBD, 0x68, 0x02, 0x00, 0x00, 0x44, 0x0F, 0x29,
@@ -154,12 +158,13 @@ constexpr unsigned char kGcUpdEntry[] = {
     0x68, 0xFF, 0xFF, 0xFF, 0x44, 0x0F, 0x29, 0xA0, 0x58, 0xFF, 0xFF, 0xFF, 0x44, 0x0F, 0x29, 0xA8, 0x48, 0xFF, 0xFF,
     0xFF, 0x8B, 0x05, 0xDC, 0x48, 0x10, 0x00, 0x48, 0x69, 0xD8, 0xD8, 0x0B, 0x00, 0x00, 0x44, 0x0F, 0x29, 0x74, 0x24,
     0x70, 0x44, 0x0F, 0x29, 0x7C, 0x24, 0x60, 0x48, 0x03, 0xFB};
-// updateBuffers +0x1909C: gOrigin (cPerView +0x610) = ContextBase +0x2C, gCameraPos (+0x620) = +0x20.
+// updateBuffers gcUpdOrigin (+0x1909C): gOrigin (cPerView +0x610) = ContextBase +0x2C, gCameraPos (+0x620) = +0x20.
 constexpr unsigned char kGcUpdOrigin[] = {0xF2, 0x0F, 0x10, 0x46, 0x2C, 0xF2, 0x0F, 0x11, 0x87, 0x10, 0x06, 0x00, 0x00,
                                           0x8B, 0x46, 0x34, 0x89, 0x87, 0x18, 0x06, 0x00, 0x00, 0xF2, 0x0F, 0x10, 0x46,
                                           0x20, 0xF2, 0x0F, 0x11, 0x87, 0x20, 0x06, 0x00, 0x00, 0x8B, 0x46, 0x28, 0x89,
                                           0x87, 0x28, 0x06, 0x00, 0x00};
-// updateBuffers +0x19508: uploads 0x970 bytes from block +0x268 into one of its two buffers and binds it (slot 7).
+// updateBuffers gcUpdUpload (+0x19508; displacements at 2, 9, 27, 58, 81: its buffers): uploads 0x970 bytes from
+// block +0x268 into one of its two buffers and binds it (slot 7).
 constexpr unsigned char kGcUpdUpload[] = {
     0x8B, 0x05, 0x12, 0x40, 0x10, 0x00, 0x48, 0x8D, 0x1D, 0x43, 0x40, 0x10, 0x00, 0xFF, 0xC8, 0x83, 0xE0, 0x01, 0x44,
     0x8B, 0xC0, 0x48, 0x03, 0xC0, 0x44, 0x89, 0x05, 0xF9, 0x3F, 0x10, 0x00, 0x48, 0x8B, 0x0C, 0xC3, 0x48, 0x85, 0xC9,
@@ -167,15 +172,14 @@ constexpr unsigned char kGcUpdUpload[] = {
     0x05, 0xDA, 0x3F, 0x10, 0x00, 0x45, 0x85, 0xF6, 0xBA, 0x07, 0x00, 0x00, 0x00, 0x41, 0x0F, 0x49, 0xD6, 0x85, 0xD2,
     0x78, 0x1A, 0x48, 0x8B, 0x05, 0xD3, 0x83, 0x0B, 0x00, 0x4D, 0x03, 0xC0, 0x48, 0x8B, 0x08, 0x4E, 0x8B, 0x04, 0xC3,
     0x48, 0x8B, 0x01, 0xFF, 0x90, 0xC8, 0x00, 0x00, 0x00};
-// GraphicsVista +0x1F224 (Graphics::Context::bindViewportContextToGPU): the viewport's camera - origin (+0x320),
+// GraphicsVista gvBindCopy (+0x1F224, Graphics::Context::bindViewportContextToGPU): the viewport's camera - origin (+0x320),
 // origin (+0x32C) and camera (+0x308) into the context (+0x20, +0x2C, +0x08), before it calls updateBuffers.
 constexpr unsigned char kGvBindCopy[] = {
     0xF2, 0x41, 0x0F, 0x10, 0x80, 0x20, 0x03, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x41, 0x20, 0x41, 0x8B, 0x80, 0x28, 0x03,
     0x00, 0x00, 0x89, 0x41, 0x28, 0xF2, 0x41, 0x0F, 0x10, 0x80, 0x2C, 0x03, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x41, 0x2C,
     0x41, 0x8B, 0x80, 0x34, 0x03, 0x00, 0x00, 0x89, 0x41, 0x34, 0x41, 0x0F, 0x10, 0x80, 0x08, 0x03, 0x00, 0x00, 0x0F,
     0x11, 0x41, 0x08, 0xF2, 0x41, 0x0F, 0x10, 0x88, 0x18, 0x03, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x49, 0x18};
-constexpr uintptr_t kGvBindCopyRva = 0x1F224;
-// enlight.dll: the cloud implementation (pointer at +0xA08D8): +0x1740 the origin its volume offset is for (float3),
+// enlight.dll: the cloud implementation (pointer enImpl, +0xA08D8): +0x1740 the origin its volume offset is for (float3),
 // +0x1770 the offset, +0x1780 the scale. The per-frame update writes all three together (+0x2869D .. +0x28713, the
 // origin from the same float3 the offset is computed with); the exported CloudsModule::getCloudVolumeOffset / Scale
 // (the binder's source) call the facade ?clouds@enlight's vtable slots 12 / 13 (+0x24420 / +0x24440), which return
@@ -183,17 +187,15 @@ constexpr uintptr_t kGvBindCopyRva = 0x1F224;
 constexpr const char* kEnCloudsName = "?clouds@enlight@@3AEAVClouds@1@EA";
 constexpr const char* kEnGetOffsetName = "?getCloudVolumeOffset@CloudsModule@render@@QEBA?AVVec3f@osg@@XZ";
 constexpr const char* kEnGetScaleName = "?getCloudVolumeScale@CloudsModule@render@@QEBA?AVVec3f@osg@@XZ";
-constexpr uintptr_t kEnImplRva = 0xA08D8, kEnFacadeVtblRva = 0x7C850, kEnGetOffRva = 0x24420, kEnGetScaleRva = 0x24440;
-constexpr uintptr_t kEnCloudsRefRva = 0x9A178;   // ?clouds@enlight: the reference to the facade object
-constexpr uintptr_t kEnExpOffRva = 0x2FD70, kEnExpScaleRva = 0x2FD90, kEnUpdStoresRva = 0x2869D;
 constexpr size_t kEnOrigin = 0x1740, kEnOffset = 0x1770, kEnScale = 0x1780;
-// +0x24420 / +0x24440 (facade slots 12, 13): rax = [+0xA08D8]; return [rax+1770h] / [rax+1780h].
+// enGetOff / enGetScale (+0x24420 / +0x24440, facade slots 12, 13): rax = [enImpl] (displacements at 3, 35);
+// return [rax+1770h] / [rax+1780h].
 constexpr unsigned char kEnGetters[] = {
     0x48, 0x8B, 0x05, 0xB1, 0xC4, 0x07, 0x00, 0xF2, 0x0F, 0x10, 0x80, 0x70, 0x17, 0x00, 0x00, 0x8B, 0x80, 0x78, 0x17,
     0x00, 0x00, 0xF2, 0x0F, 0x11, 0x02, 0x89, 0x42, 0x08, 0x48, 0x8B, 0xC2, 0xC3, 0x48, 0x8B, 0x05, 0x91, 0xC4, 0x07,
     0x00, 0xF2, 0x0F, 0x10, 0x80, 0x80, 0x17, 0x00, 0x00, 0x8B, 0x80, 0x88, 0x17, 0x00, 0x00, 0xF2, 0x0F, 0x11, 0x02,
     0x89, 0x42, 0x08, 0x48, 0x8B, 0xC2, 0xC3};
-// +0x2869D: offset -> +0x1770, scale -> +0x1780, origin [r14] -> +0x1740.
+// enUpdStores (+0x2869D; displacement at 47: a constant): offset -> +0x1770, scale -> +0x1780, origin [r14] -> +0x1740.
 constexpr unsigned char kEnUpdStores[] = {
     0xF2, 0x0F, 0x11, 0xAF, 0x70, 0x17, 0x00, 0x00, 0xF3, 0x0F, 0x5C, 0xD1, 0xF3, 0x44, 0x0F, 0x11, 0x87, 0xCC, 0x17,
     0x00, 0x00, 0x89, 0x87, 0x7C, 0x17, 0x00, 0x00, 0xF3, 0x0F, 0x58, 0xDA, 0xF3, 0x0F, 0x5E, 0xDF, 0xF3, 0x0F, 0x11,
@@ -202,7 +204,8 @@ constexpr unsigned char kEnUpdStores[] = {
     0xF2, 0x0F, 0x11, 0x87, 0x80, 0x17, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x97, 0x88, 0x17, 0x00, 0x00, 0xF2, 0x41, 0x0F,
     0x10, 0x06, 0xF2, 0x0F, 0x11, 0x87, 0x40, 0x17, 0x00, 0x00, 0x0F, 0x28, 0xC3, 0x41, 0x8B, 0x46, 0x08, 0x89, 0x87,
     0x48, 0x17, 0x00, 0x00};
-// The exported getters (+0x2FD70 / +0x2FD90): rcx = [?clouds@enlight]; call [vtbl+60h] / [vtbl+68h].
+// The exported getters (enExpOff / enExpScale, +0x2FD70 / +0x2FD90): rcx = [?clouds@enlight] (displacement at 9:
+// enCloudsRef); call [vtbl+60h] / [vtbl+68h].
 constexpr unsigned char kEnExpGetter[2][0x1F] = {
     {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x0D, 0xFB, 0xA3, 0x06, 0x00, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0x01,
      0xFF, 0x50, 0x60, 0x48, 0x8B, 0xC3, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3},
@@ -764,7 +767,7 @@ std::string TypeText(int type, double camY, double now) {
     return b;
 }
 
-// The provider's collectRenderables (vtable +0x23BB90): DCS's call, then note the provider's rain object. It is
+// The provider's collectRenderables (vtable visProvVtbl slot 1): DCS's call, then note the provider's rain object. It is
 // read again at every frame's collection, so a draw only ever uses the rain object of a live provider.
 uintptr_t CollectWrap(void* self, uintptr_t count, void* a3, void* a4, void* a5) {
     const uintptr_t r = g_collect(self, count, a3, a4, a5);
@@ -1059,9 +1062,14 @@ void** ImportSlot(HMODULE mod, const char* dll, const char* func) {
     return nullptr;
 }
 
-bool CodeIs(const unsigned char* at, const unsigned char* bytes, size_t n) {
-    unsigned char b[0x80];
-    return n <= sizeof(b) && SafeRead(at, b, n) && memcmp(b, bytes, n) == 0;
+bool CodeIs(const unsigned char* at, const unsigned char* bytes, size_t n, std::initializer_list<size_t> rel = {}) {
+    return n <= 0x100 && CodeMatches(at, bytes, n, rel);
+}
+
+// The RIP-relative displacement at `at + off` (instruction ending at `at + end`) leads to `target`.
+bool RelTo(const unsigned char* at, size_t off, size_t end, const unsigned char* target) {
+    int32_t d = 0;
+    return SafeRead(at + off, &d, sizeof(d)) && at + end + d == target;
 }
 
 // The far views' cloud lookup: GraphicsVista's and enlight's imports of ContextBase::updateBuffers -> UploadWrap.
@@ -1073,51 +1081,60 @@ std::string FarInstall() {
     if (!gc || !gv || !en) return "GraphicsCore.dll, GraphicsVista.dll or enlight.dll not loaded";
     auto gb = reinterpret_cast<unsigned char*>(gc), vb = reinterpret_cast<unsigned char*>(gv),
          eb = reinterpret_cast<unsigned char*>(en);
-    if (reinterpret_cast<unsigned char*>(GetProcAddress(gc, kGcUpdateName)) != gb + kGcUpdateRva)
-        return "updateBuffers is not at GraphicsCore+0x18BD0";
-    if (reinterpret_cast<unsigned char*>(GetProcAddress(gc, kGcSetCloudName)) != gb + kGcSetCloudRva)
-        return "setCloudVolumeTransform is not at GraphicsCore+0x189D0";
-    if (reinterpret_cast<unsigned char*>(GetProcAddress(en, kEnGetOffsetName)) != eb + kEnExpOffRva ||
-        reinterpret_cast<unsigned char*>(GetProcAddress(en, kEnGetScaleName)) != eb + kEnExpScaleRva)
-        return "CloudsModule::getCloudVolumeOffset / Scale are not at enlight+0x2FD70 / +0x2FD90";
-    if (reinterpret_cast<unsigned char*>(GetProcAddress(en, kEnCloudsName)) != eb + kEnCloudsRefRva)
-        return "enlight's clouds facade is not at +0x9A178";
+    const DcsAddrs& a = Addr();
+    if (reinterpret_cast<unsigned char*>(GetProcAddress(gc, kGcUpdateName)) != gb + a.gcUpdate)
+        return "updateBuffers is not at " + At("GraphicsCore", a.gcUpdate);
+    if (reinterpret_cast<unsigned char*>(GetProcAddress(gc, kGcSetCloudName)) != gb + a.gcSetCloud)
+        return "setCloudVolumeTransform is not at " + At("GraphicsCore", a.gcSetCloud);
+    if (reinterpret_cast<unsigned char*>(GetProcAddress(en, kEnGetOffsetName)) != eb + a.enExpOff ||
+        reinterpret_cast<unsigned char*>(GetProcAddress(en, kEnGetScaleName)) != eb + a.enExpScale)
+        return "CloudsModule::getCloudVolumeOffset / Scale are not at " + At("enlight", a.enExpOff) + " / " + At("", a.enExpScale);
+    if (reinterpret_cast<unsigned char*>(GetProcAddress(en, kEnCloudsName)) != eb + a.enCloudsRef)
+        return "enlight's clouds facade is not at " + At("", a.enCloudsRef);
     const struct {
         const unsigned char* at;
         const unsigned char* bytes;
         size_t n;
         const char* what;
+        std::initializer_list<size_t> rel;
     } checks[] = {
-        {gb + kGcSetCloudRva, kGcSetCloud, sizeof(kGcSetCloud), "GraphicsCore: setCloudVolumeTransform"},
-        {gb + 0x18BE9, kGcUpdEntry, sizeof(kGcUpdEntry), "GraphicsCore: updateBuffers' block"},
-        {gb + 0x1909C, kGcUpdOrigin, sizeof(kGcUpdOrigin), "GraphicsCore: updateBuffers' gOrigin"},
-        {gb + 0x19508, kGcUpdUpload, sizeof(kGcUpdUpload), "GraphicsCore: updateBuffers' upload"},
-        {vb + kGvBindCopyRva, kGvBindCopy, sizeof(kGvBindCopy), "GraphicsVista: bindViewportContextToGPU"},
-        {eb + kEnGetOffRva, kEnGetters, sizeof(kEnGetters), "enlight: the volume offset / scale getters"},
-        {eb + kEnUpdStoresRva, kEnUpdStores, sizeof(kEnUpdStores), "enlight: the volume update"},
-        {eb + kEnExpOffRva, kEnExpGetter[0], sizeof(kEnExpGetter[0]), "enlight: CloudsModule::getCloudVolumeOffset"},
-        {eb + kEnExpScaleRva, kEnExpGetter[1], sizeof(kEnExpGetter[1]), "enlight: CloudsModule::getCloudVolumeScale"},
+        {gb + a.gcSetCloud, kGcSetCloud, sizeof(kGcSetCloud), "GraphicsCore: setCloudVolumeTransform", {7, 21}},
+        {gb + a.gcUpdEntry, kGcUpdEntry, sizeof(kGcUpdEntry), "GraphicsCore: updateBuffers' block", {3, 79}},
+        {gb + a.gcUpdOrigin, kGcUpdOrigin, sizeof(kGcUpdOrigin), "GraphicsCore: updateBuffers' gOrigin", {}},
+        {gb + a.gcUpdUpload, kGcUpdUpload, sizeof(kGcUpdUpload), "GraphicsCore: updateBuffers' upload", {2, 9, 27, 58, 81}},
+        {vb + a.gvBindCopy, kGvBindCopy, sizeof(kGvBindCopy), "GraphicsVista: bindViewportContextToGPU", {}},
+        {eb + a.enGetOff, kEnGetters, sizeof(kEnGetters), "enlight: the volume offset / scale getters", {3, 35}},
+        {eb + a.enUpdStores, kEnUpdStores, sizeof(kEnUpdStores), "enlight: the volume update", {47}},
+        {eb + a.enExpOff, kEnExpGetter[0], sizeof(kEnExpGetter[0]), "enlight: CloudsModule::getCloudVolumeOffset", {9}},
+        {eb + a.enExpScale, kEnExpGetter[1], sizeof(kEnExpGetter[1]), "enlight: CloudsModule::getCloudVolumeScale", {9}},
     };
     for (const auto& c : checks)
-        if (!CodeIs(c.at, c.bytes, c.n)) return std::string(c.what) + " is not the expected code";
+        if (!CodeIs(c.at, c.bytes, c.n, c.rel)) return std::string(c.what) + " is not the expected code";
+    // The globals those displacements lead to are the ones read here.
+    if (!RelTo(gb + a.gcSetCloud, 7, 11, gb + a.gcIndex) || !RelTo(gb + a.gcSetCloud, 21, 25, gb + a.gcArray) ||
+        !RelTo(gb + a.gcUpdEntry, 3, 7, gb + a.gcArray) || !RelTo(gb + a.gcUpdEntry, 79, 83, gb + a.gcIndex))
+        return "GraphicsCore: the block stack is not at " + At("", a.gcArray) + " / " + At("", a.gcIndex);
+    if (a.enGetOff + 32 != a.enGetScale || !RelTo(eb + a.enGetOff, 3, 7, eb + a.enImpl) || !RelTo(eb + a.enGetOff, 35, 39, eb + a.enImpl) ||
+        !RelTo(eb + a.enExpOff, 9, 13, eb + a.enCloudsRef) || !RelTo(eb + a.enExpScale, 9, 13, eb + a.enCloudsRef))
+        return "enlight: the cloud implementation is not at " + At("", a.enImpl);
     // the facade object the exported getters call uses the vtable whose slots 12 / 13 are the checked getters
     const unsigned char* facade = nullptr;
     const unsigned char* vptr = nullptr;
     const unsigned char* slots[2] = {};
-    if (!SafeRead(eb + kEnCloudsRefRva, &facade, sizeof(facade)) || !facade || !SafeRead(facade, &vptr, sizeof(vptr)) ||
-        vptr != eb + kEnFacadeVtblRva || !SafeRead(vptr + 12 * sizeof(void*), slots, sizeof(slots)) ||
-        slots[0] != eb + kEnGetOffRva || slots[1] != eb + kEnGetScaleRva)
+    if (!SafeRead(eb + Addr().enCloudsRef, &facade, sizeof(facade)) || !facade || !SafeRead(facade, &vptr, sizeof(vptr)) ||
+        vptr != eb + Addr().enFacadeVtbl || !SafeRead(vptr + 12 * sizeof(void*), slots, sizeof(slots)) ||
+        slots[0] != eb + Addr().enGetOff || slots[1] != eb + Addr().enGetScale)
         return "enlight's clouds facade does not use the expected vtable";
     void** s[2] = {ImportSlot(gv, "GraphicsCore.dll", kGcUpdateName), ImportSlot(en, "GraphicsCore.dll", kGcUpdateName)};
     for (void** slot : s) {
         void* cur = nullptr;
-        if (!slot || !SafeRead(slot, &cur, sizeof(cur)) || cur != gb + kGcUpdateRva)
+        if (!slot || !SafeRead(slot, &cur, sizeof(cur)) || cur != gb + Addr().gcUpdate)
             return "an import of updateBuffers (GraphicsVista, enlight) does not lead to GraphicsCore's";
     }
-    g_gcIndex = reinterpret_cast<const uint32_t*>(gb + kGcIndexRva);
-    g_gcArray = reinterpret_cast<unsigned char* const*>(gb + kGcArrayRva);
-    g_enImpl = reinterpret_cast<void* const*>(eb + kEnImplRva);
-    g_upload = reinterpret_cast<UploadFn>(gb + kGcUpdateRva);
+    g_gcIndex = reinterpret_cast<const uint32_t*>(gb + Addr().gcIndex);
+    g_gcArray = reinterpret_cast<unsigned char* const*>(gb + Addr().gcArray);
+    g_enImpl = reinterpret_cast<void* const*>(eb + Addr().enImpl);
+    g_upload = reinterpret_cast<UploadFn>(gb + Addr().gcUpdate);
     if (!WritePtr(s[0], reinterpret_cast<void*>(&UploadWrap))) return "could not patch GraphicsVista's import";
     if (!WritePtr(s[1], reinterpret_cast<void*>(&UploadWrap))) {
         WritePtr(s[0], reinterpret_cast<void*>(g_upload));
@@ -1144,14 +1161,16 @@ void ResetBorrow() {
 std::string BorrowInstall(unsigned char* vb) {
     if (g_borrowInstalled) return "";
     void* vt[2] = {};
-    if (!SafeRead(vb + kProvVtblRva, vt, sizeof(vt)) || vt[0] != vb + kProvSlot0Fn || vt[1] != vb + kCollectRva)
+    const DcsAddrs& a = Addr();
+    if (!SafeRead(vb + a.visProvVtbl, vt, sizeof(vt)) || vt[0] != vb + a.visProvSlot0 || vt[1] != vb + a.visProvCollect)
         return "the precipitation provider's vtable is not as expected";
-    if (!CodeIs(vb + kCollectRva, kCollectEntry, sizeof(kCollectEntry)) ||
-        !CodeIs(vb + 0xC9AA5, kCollectRain, sizeof(kCollectRain)) || !CodeIs(vb + 0xC9ACA, kCollectSnow, sizeof(kCollectSnow)))
+    if (!CodeIs(vb + a.visProvCollect, kCollectEntry, sizeof(kCollectEntry), {17}) ||
+        !CodeIs(vb + a.visProvRainCall, kCollectRain, sizeof(kCollectRain), {15}) ||
+        !CodeIs(vb + a.visProvSnowCall, kCollectSnow, sizeof(kCollectSnow), {15}))
         return "collectRenderables is not the expected code";
     ResetBorrow();
-    g_collect = reinterpret_cast<CollectFn>(vb + kCollectRva);
-    void** slot = reinterpret_cast<void**>(vb + kProvSlotRva);
+    g_collect = reinterpret_cast<CollectFn>(vb + Addr().visProvCollect);
+    void** slot = reinterpret_cast<void**>(vb + (Addr().visProvVtbl + 8));
     if (!WritePtr(slot, reinterpret_cast<void*>(&CollectWrap))) return "could not patch the provider's vtable";
     g_provSlot = slot;
     g_borrowInstalled = true;
@@ -1187,27 +1206,29 @@ std::string RainInstall() {
     if (!CompatOk()) return CompatWhy();
     auto vb = reinterpret_cast<unsigned char*>(vis);
     auto eb = reinterpret_cast<unsigned char*>(eff);
-    unsigned char code[sizeof(kDrawCode)];
-    if (!SafeRead(vb + kDrawRva, code, sizeof(code)) || memcmp(code, kDrawCode, sizeof(code)) != 0)
-        return "Visualizer+0xC9C60 is not the expected code";
+    const DcsAddrs& a = Addr();
+    if (!CodeIs(vb + a.visRainDraw, kDrawCode, sizeof(kDrawCode), RAIN_DRAW_REL) ||
+        !RelTo(vb + a.visRainDraw, kDrawCodeDrawCall, kDrawCodeDrawCall + 4, vb + a.visRainDrawIat))
+        return At("Visualizer", a.visRainDraw) + " is not the expected code";
     void* vt[2] = {};
-    if (!SafeRead(vb + kVtblRva, vt, sizeof(vt)) || vt[0] != vb + kSlot0Fn || vt[1] != vb + kDrawRva)
+    if (!SafeRead(vb + a.visRainVtbl, vt, sizeof(vt)) || vt[0] != vb + a.visRainSlot0 || vt[1] != vb + a.visRainDraw)
         return "the precipitation renderable's vtable is not as expected";
     for (const CodeCheck& c : kEffChecks) {
-        unsigned char b[128];
-        if (c.size > sizeof(b) || !SafeRead(eb + c.rva, b, c.size) || memcmp(b, c.bytes, c.size) != 0)
+        if (!CodeIs(eb + a.*c.rva, c.bytes, c.size, {c.rel[0] ? c.rel[0] : c.size, c.rel[1] ? c.rel[1] : c.size}))
             return std::string("Effects2: ") + c.what + " is not the expected code";
     }
-    if (!CodeIs(eb + 0x5740, kEffInitType, sizeof(kEffInitType))) return "Effects2: Rain::init's type store is not the expected code";
-    if (!CodeIs(vb + 0xC98B6, kVisInitTypes, sizeof(kVisInitTypes)))
+    if (!RelTo(eb + a.fxRainDraw, kEffDrawUpdateCall, kEffDrawUpdateCall + 4, eb + a.fxUpdate))
+        return "Effects2: Rain::draw does not call Rain::update";
+    if (!CodeIs(eb + a.fxInitType, kEffInitType, sizeof(kEffInitType))) return "Effects2: Rain::init's type store is not the expected code";
+    if (!CodeIs(vb + a.visProvInit, kVisInitTypes, sizeof(kVisInitTypes), {15}))
         return "Visualizer: the precipitation provider's Rain::init calls are not the expected code";
     void* exp = reinterpret_cast<void*>(GetProcAddress(eff, kRainDrawName));
-    if (exp != eb + kEffDrawRva) return "Rain::draw is not at Effects2+0x52E0";
+    if (exp != eb + a.fxRainDraw) return "Rain::draw is not at " + At("Effects2", a.fxRainDraw);
     void* imp = nullptr;
-    if (!SafeRead(vb + kIatRainDraw, &imp, sizeof(imp)) || imp != exp)
+    if (!SafeRead(vb + a.visRainDrawIat, &imp, sizeof(imp)) || imp != exp)
         return "Visualizer's import of Rain::draw does not lead to Effects2's";
-    void** slot = reinterpret_cast<void**>(vb + kSlotRva);
-    g_draw = reinterpret_cast<DrawFn>(vb + kDrawRva);
+    void** slot = reinterpret_cast<void**>(vb + (Addr().visRainVtbl + 8));
+    g_draw = reinterpret_cast<DrawFn>(vb + Addr().visRainDraw);
     if (!WritePtr(slot, reinterpret_cast<void*>(&Wrap))) return "could not patch the renderable vtable";
     g_slot = slot;
     g_installed = true;
@@ -1228,16 +1249,16 @@ std::string RainInstall() {
     for (auto& k : g_upState) k = 0;
     g_upOwn = g_upOutside = 0;
     g_wantFarSample = 1;
-    Log("RAIN installed: Visualizer precipitation renderable (vtable +0x23BBD8) -> wrapper; ILARTS's views draw rain and "
-        "snow %s",
+    Log("RAIN installed: Visualizer precipitation renderable (vtable %s) -> wrapper; ILARTS's views draw rain and snow %s",
+        At("", a.visRainVtbl + 8).c_str(),
         g_mode == static_cast<long>(RainMode::Auto)    ? "with their own camera's motion"
         : g_mode == static_cast<long>(RainMode::Still) ? "as for a camera at rest"
         : g_mode == static_cast<long>(RainMode::Hide)  ? "not at all"
                                                        : "as DCS does");
     const std::string borrowWhy = BorrowInstall(vb);
     if (borrowWhy.empty())
-        Log("RAIN while you are in snow: the precipitation provider's collectRenderables (vtable +0x23BB90) -> wrapper "
-            "(ILARTS's views draw DCS's rain object for the carrier when DCS draws none)");
+        Log("RAIN while you are in snow: the precipitation provider's collectRenderables (vtable %s) -> wrapper "
+            "(ILARTS's views draw DCS's rain object for the carrier when DCS draws none)", At("", a.visProvVtbl + 8).c_str());
     else
         Log("RAIN while you are in snow: NOT installed (%s); ILARTS's views show no rain while DCS draws none",
             borrowWhy.c_str());

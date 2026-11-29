@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 #include "extra_cams.h"
 
@@ -11,7 +12,7 @@
 namespace lsodiag {
 namespace {
 
-constexpr uintptr_t kSceneManagerRenderGraphVtblRva = 0x242128;  // Visualizer.dll 2.9.31 (RTTI)
+// Visualizer.dll (dcs_build.h): visSmrgVtbl (RTTI), its slot 43 visEnforceMfd.
 constexpr size_t kSceneRendererOffset = 0x6D8;                    // SceneManagerRenderGraph -> DCSSceneRenderer*
 constexpr size_t kViewportsBegin = 0xC9F8, kViewportsEnd = 0xCA00, kViewportStride = 0x3F90;
 constexpr size_t kSizesPtr = 0x7C8, kSizeEntry = 20, kSizeW = 8, kSizeH = 0xC;
@@ -47,7 +48,7 @@ std::string Resolve(SceneRenderer& s) {
     const void* obj = nullptr;
     if (!sym || !SafeReadPtr(sym, &obj) || !obj) return "Inter.dll!visualizer unavailable or null";
     const void* vptr = nullptr;
-    const void* expected = reinterpret_cast<const char*>(vis) + kSceneManagerRenderGraphVtblRva;
+    const void* expected = reinterpret_cast<const char*>(vis) + Addr().visSmrgVtbl;
     if (!SafeReadPtr(obj, &vptr) || vptr != expected) return "visualizer is not a SceneManagerRenderGraph (vtable mismatch)";
     const void* scene = nullptr;
     if (!SafeReadPtr(static_cast<const char*>(obj) + kSceneRendererOffset, &scene) || !scene)
@@ -85,7 +86,6 @@ bool SehResize(const SceneRenderer& s, int index, int w, int h, DWORD* code) {
 }
 
 constexpr int kEnforceSlot = 43;                                  // SceneManagerRenderGraph vtable
-constexpr uintptr_t kEnforceRva = 0x194230;                       // enforceResolutionOfMFD (2.9.31)
 using EnforceFn = void (*)(void* self, int index, int w, int h);
 
 bool SehEnforce(EnforceFn fn, void* self, int index, int w, int h, DWORD* code) {
@@ -112,10 +112,10 @@ std::string MfdEnforceResolution(int index, int w, int h) {
     const void* obj = nullptr;
     if (!sym || !SafeReadPtr(sym, &obj) || !obj) return "Inter.dll!visualizer unavailable or null";
     const void* vptr = nullptr;
-    auto* expectedVtbl = reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(vis) + kSceneManagerRenderGraphVtblRva);
+    auto* expectedVtbl = reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(vis) + Addr().visSmrgVtbl);
     if (!SafeReadPtr(obj, &vptr) || vptr != expectedVtbl) return "visualizer is not a SceneManagerRenderGraph (vtable mismatch)";
     const void* fn = nullptr;
-    const void* expectedFn = reinterpret_cast<const char*>(vis) + kEnforceRva;
+    const void* expectedFn = reinterpret_cast<const char*>(vis) + Addr().visEnforceMfd;
     if (!SafeReadPtr(&expectedVtbl[kEnforceSlot], &fn) || fn != expectedFn)
         return "vtable slot 43 is not enforceResolutionOfMFD";
     DWORD code = 0;

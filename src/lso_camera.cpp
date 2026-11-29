@@ -4,6 +4,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <cmath>
@@ -17,11 +18,10 @@
 namespace lsodiag {
 namespace {
 
-constexpr int kSlotGetLsoCamera = 0xF8 / 8;  // IView slot 31 (Visualizer 0xBCFC0 / 0xBC250)
+constexpr int kSlotGetLsoCamera = 0xF8 / 8;  // IView slot 31 (Visualizer visPlatSetup / visPlatOverlay)
 constexpr size_t kScanBytes = 0x2000;         // how much of the globalView object to scan for the pointer
-// Visualizer.dll: the return address of the slot-31 call in the PLAT view setup (+0xBCFC0), the frame
-// time (double) and its step (double).
-constexpr uintptr_t kPlatSetupRetRva = 0xBD015, kFrameTimeRva = 0x2E1778, kFrameStepRva = 0x2E1788;
+// Visualizer.dll (dcs_build.h): visPlatSetupRet = the return address of the slot-31 call in the PLAT view setup
+// (visPlatSetup); visFrameTime / visFrameStep = the frame time (double) and its step (double).
 
 using GetCamFn = void* (*)(void* self);
 using GetDoubleFn = double (*)(void* self);
@@ -41,7 +41,7 @@ struct State {
 // LSO station) it returns the LSO camera last returned this mission, provided that object still
 // carries the same vptr - to callers inside Visualizer.dll only. DCS code and DCS's vtable are not
 // modified; the original vptr is put back by LsoKeepPlatStop(). Of the unprotected modules only
-// Visualizer calls slot 31, at the two PLAT render sites (0xBC250, 0xBCFC0); protected ones
+// Visualizer calls slot 31, at the two PLAT render sites (visPlatOverlay, visPlatSetup); protected ones
 // (Supercarrier +0x370C7, possibly DCS.exe or aircraft modules) always get DCS's own answer.
 // Every other slot is DCS's own function unless verbose logging was on at the start (call counting,
 // slots 12 / 13) or the Supercarrier override was asked for (slots 12 / 13).
@@ -58,7 +58,7 @@ struct Keep {
     volatile LONG64 dcsNull = 0, substituted = 0, passed = 0;
 } g_keep;
 
-uintptr_t g_viewSetupRet = 0;          // Visualizer+0xBD015: return address of the PLAT view setup call
+uintptr_t g_viewSetupRet = 0;          // Visualizer visPlatSetupRet: return address of the PLAT view setup call
 uintptr_t g_visLo = 0, g_visHi = 0;    // Visualizer.dll: the only callers that get the kept camera
 volatile ULONGLONG g_stationTick = 0;  // last time DCS itself returned an LSO camera
 bool AtStation() { return GetTickCount64() - g_stationTick < 500; }
@@ -69,8 +69,8 @@ bool AtStation() { return GetTickCount64() - g_stationTick < 500; }
 // 0.174 deg. The hull is drawn smoothly, so the deck twitches against the camera and the sky moves in
 // steps. Right after one of its own steps the camera is consistent with the ship (offset repeatable to
 // 0.0015 deg), so: rel = camera axes expressed in ship axes, taken at those steps; every frame the
-// orientation handed to Visualizer's PLAT view setup (+0xBCFC0, the only place that reads the matrix, via
-// vtable slot 1) is rel applied to the ship's current axes. Only that caller (return address +0xBD015)
+// orientation handed to Visualizer's PLAT view setup (visPlatSetup, the only place that reads the matrix, via
+// vtable slot 1) is rel applied to the ship's current axes. Only that caller (return address visPlatSetupRet)
 // gets a wrapper object; everybody else gets DCS's camera.
 struct Smooth {
     volatile unsigned char enabled = 0;
@@ -125,10 +125,10 @@ void* WrapMatrix(void*, void* ret) {
     void* p = reinterpret_cast<GetMatrixFn>(const_cast<void*>(g_smooth.realVtbl[1]))(g_smooth.real, ret);
     if (p && g_smooth.visRet) {
         const double* rm = static_cast<const double*>(p);
-        const uintptr_t vis = g_smooth.visRet - kPlatSetupRetRva;
+        const uintptr_t vis = g_smooth.visRet - Addr().visPlatSetupRet;
         QueryPerformanceCounter(&g_smooth.renderQpc);
-        SafeRead(reinterpret_cast<const void*>(vis + kFrameTimeRva), &g_smooth.renderTime, sizeof(double));  // frame time
-        SafeRead(reinterpret_cast<const void*>(vis + kFrameStepRva), &g_smooth.renderDt, sizeof(double));    // its step
+        SafeRead(reinterpret_cast<const void*>(vis + Addr().visFrameTime), &g_smooth.renderTime, sizeof(double));  // frame time
+        SafeRead(reinterpret_cast<const void*>(vis + Addr().visFrameStep), &g_smooth.renderDt, sizeof(double));    // its step
         g_smooth.renderPos[0] = rm[12];
         g_smooth.renderPos[1] = rm[13];
         g_smooth.renderPos[2] = rm[14];
@@ -193,7 +193,7 @@ void* HookGetLsoCamera(void* self) {
         }
     }
     // Visualizer's PLAT view setup: the synthetic camera (plat_cam.h) when it is running. Every other
-    // caller (the overlay callback +0xBC250, Supercarrier) keeps DCS's own answer.
+    // caller (the overlay callback visPlatOverlay, Supercarrier) keeps DCS's own answer.
     if (g_viewSetupRet && reinterpret_cast<uintptr_t>(ra) == g_viewSetupRet) {
         if (void* s = PlatCamForViewSetup(cam)) return s;
     }
@@ -515,7 +515,7 @@ std::string LsoSmoothEnable(bool on) {
     HMODULE vis = GetModuleHandleW(L"Visualizer.dll");
     if (!vis) return "Visualizer.dll not loaded";
     if (!CompatOk()) return CompatWhy();
-    g_smooth.visRet = reinterpret_cast<uintptr_t>(vis) + kPlatSetupRetRva;
+    g_smooth.visRet = reinterpret_cast<uintptr_t>(vis) + Addr().visPlatSetupRet;
     g_smooth.wrapVtbl[0] = reinterpret_cast<const void*>(&WrapForward<0>);
     g_smooth.wrapVtbl[1] = reinterpret_cast<const void*>(&WrapMatrix);
     g_smooth.wrapVtbl[2] = reinterpret_cast<const void*>(&WrapDouble2);
@@ -760,7 +760,7 @@ std::string LsoKeepPlatStart() {
     g_keep.view = view;
     g_keep.enabled = 1;
     if (HMODULE vis = GetModuleHandleW(L"Visualizer.dll"); vis && CompatOk()) {
-        g_viewSetupRet = reinterpret_cast<uintptr_t>(vis) + kPlatSetupRetRva;
+        g_viewSetupRet = reinterpret_cast<uintptr_t>(vis) + Addr().visPlatSetupRet;
         if (!ModuleRange(L"Visualizer.dll", &g_visLo, &g_visHi)) g_visLo = g_visHi = 0;
     } else {
         g_visLo = g_visHi = 0;  // nobody gets the kept camera

@@ -83,7 +83,7 @@ Both return `ERROR_SUCCESS`, `ERROR_BUSY` (a pass is already running) or `ERROR_
 ### Loading inside DCS (Lua C module via a GUI hook)
 
 The DLL also exports `luaopen_ILARTS`, so DCS can load it with `require`, the same way
-Tacview loads its DLL. Install / uninstall (DCS 2.9.31.29434 only; single player, multiplayer host
+Tacview loads its DLL. Install / uninstall (the DCS builds in tools/dcs_builds.py; single player, multiplayer host
 or multiplayer client):
 
 ```powershell
@@ -559,7 +559,11 @@ build\Release\rain_test.exe "C:\Program Files\Eagle Dynamics\DCS World"       # 
 build\Release\own_canopy_test.exe "C:\Program Files\Eagle Dynamics\DCS World"  # own-canopy wrappers, fetch probe, log lines; patches on the mapped NGModel.dll (installed twice)
 build\Release\plat_ui_test.exe "C:\Program Files\Eagle Dynamics\DCS World"     # PLAT UI state search, real Lua states from DCS's lua.dll
 build\Release\origin_split_test.exe "C:\Program Files\Eagle Dynamics\DCS World"  # per-object origin split (models, arresting cables); vtable patches on the mapped Visualizer.dll and enlight.dll
+build\Release\compat_test.exe "C:\Program Files\Eagle Dynamics\DCS World"      # DCS compatibility check and the per-build address table (below); map objects and hull refresh patches on the mapped Visualizer.dll
 ```
+
+The tests that map DCS's DLLs take the addresses of the build installed (its file version must be in
+tools/dcs_builds.py); with an older install they test that build's row.
 
 `plat_ui_test` loads DCS's `lua.dll` (plain Lua 5.1, read from the install, nothing written) and drives
 src/plat_ui.cpp's recording and search with real states: an unknown state probed once per sighting and only while
@@ -733,21 +737,56 @@ threads (two reports in a row cover only their own frames).
 
 ## DCS compatibility check (after DCS updates)
 
-Every address, offset and expected byte in src/ is for one DCS build (`engine.h: kVerifiedBuild`). At
-mission start the DLL runs `compat.cpp`: on the verified build it runs; on another build it compares 69
-code fingerprints (`src/compat_sigs.inc`: every patched site, every called function, the code that holds
-the offsets it uses, the instructions through which DCS reads the globals it reads; relocated bytes
-masked) plus the DCS.exe globalView vtable and slot 31 with the running DCS. All identical: it runs as
-usual ("matched"). Any difference: nothing is installed, the hook only publishes the compat block and the
-viewer shows "DCS version not compatible" with the version to roll back to. Every install path checks
-`CompatOk()`.
+One ILARTS supports several DCS builds. Every DCS address it uses is a field of `DcsAddrs`, one row per supported
+build, all in one table: `tools/dcs_builds.py` (the source; `python tools\dcs_builds.py` writes
+`src/dcs_addrs.inc`, `src/dcs_builds.inc` and `src/compat/sigs_index.inc`). The code reads them through `Addr()`
+(`src/dcs_build.h`); offsets inside objects and the code bytes the patches check are the same in every build so
+far and stay constants (the fingerprints below would catch a change). Each build also has its own code
+fingerprints, `src/compat/sigs_<build>.inc` (118: every patched site, every called function, the code that holds
+the offsets it uses, the instructions through which DCS reads the globals it reads; relocated bytes masked),
+made by `tools/gen_compat.py` while that build is installed and kept as made.
 
-After a DCS update that fails the check: find the changed addresses again (the fingerprints in
-`src/compat_sigs.inc` show the code around each), update src/, set `kVerifiedBuild`, and regenerate the fingerprints from the new install:
+At mission start `compat.cpp` picks the build:
+- DCS.exe's version is in the table: that build's fingerprints are compared (a mismatch is only logged as a
+  warning, "verified") and its addresses are used.
+- Any other version: the fingerprints of each supported build, newest first. The first whose fingerprints all
+  match (plus the DCS.exe globalView vtable and slot 31) lends its addresses ("matched"). None: nothing is
+  installed, the hook only publishes the compat block and the viewer shows "DCS version not compatible" with the
+  newest supported build to roll back to.
+
+Every install path checks `CompatOk()`. The log says which build's addresses are in use (`COMPAT DCS ...:
+verified, 119 fingerprints checked, 0 differ, addresses of 2.9.32.30490`). Code checks that contain
+displacements (RIP-relative operands, calls into other functions) compare the bytes with those masked
+(`CodeMatches`) and check where the displacement leads instead, so they hold in every build.
+
+DCS.exe is packed, so its two addresses (`exeGlobalViewVtbl`, `exeLsoGetter`) are known only from a running
+DCS: a compat mismatch line gives the vtable, and `COMPAT DCS.exe globalView slot 31 at +0x...` the getter.
+`exeLsoGetter` 0 = not known yet: the check then only requires slot 31 to point into DCS.exe.
+
+After a DCS update that fails the check (or before it, with the new build installed):
 
 ```powershell
-python tools\gen_compat.py "C:\Program Files\Eagle Dynamics\DCS World"   # needs pip install pefile capstone
+python tools\find_moved.py "C:\Program Files\Eagle Dynamics\DCS World"   # where each fingerprint of the newest build went; proposes the new row
 ```
+
+`find_moved.py` searches each fingerprint with its displacements and relocated bytes as wildcards. Found once =
+the same code at a new place; from those places, the calls and globals inside them, the exports and the vtables
+whose code slots it found, it prints a proposed `BUILDS` row (None = find by hand, e.g. with the fingerprints'
+code around each in the old build's `.inc`). `--from <build>` starts from an older row (a check of the tool:
+from 2.9.31.29434 it reproduces the 2.9.32.30490 row). NONE for a fingerprint means the code itself changed:
+compare the function by hand (docs/FINDINGS.md, "Port to DCS 2.9.32.30490"). Then:
+
+```powershell
+# add the row to tools\dcs_builds.py (newest last), then:
+python tools\gen_compat.py "C:\Program Files\Eagle Dynamics\DCS World"   # this build's fingerprints; needs pip install pefile capstone
+python tools\dcs_builds.py                                                # the address table and the fingerprint index
+# build, run the offline tests (they map the installed DLLs and take its row), then the first run in DCS:
+# fill in exeGlobalViewVtbl / exeLsoGetter from the log
+```
+
+Before updating DCS, copy the DLLs ILARTS uses to `%LOCALAPPDATA%\DCS-LSO-Diagnostic\dcs-<build>-bin` (the
+modules in `tools/dcs_builds.py` plus `DCS.exe`, `lua.dll`, `Input.dll`): the old build's code is then at hand for
+comparisons.
 
 ## DCS crash dumps
 
@@ -793,13 +832,25 @@ a mod manager would copy into Saved Games):
 - `dist\DCS-ILARTS-Setup-<version>.exe` with Inno Setup 6 (`deploy\ILARTS.iss`): per user, into the Saved Games
   folder it finds; runs `ILARTS.exe --repair` afterwards; Start menu "DCS ILARTS" and "DCS ILARTS - Repair"
   (`--repair --report`); optional virtual cameras (`--install-cameras`, elevated for that step); uninstall
-  removes them (`--uninstall-cameras`). The uninstaller lives in `Mods\tech\ILARTS\uninstall`.
+  removes them (`--uninstall-cameras`). The uninstaller lives in `Mods\tech\ILARTS\uninstall`. An update never asks
+  for a Windows restart: `--install-cameras` moves a component the camera service holds aside
+  (`ILARTSCam.dll.<n>.old`), copies the new one, restarts the service and deletes the old copy, or leaves it for the
+  next install to delete. It queues nothing for the next restart, which Setup would detect after its [Run] steps
+  (`RestartIfNeededByRun`) and ask for (up to 1.1.2.2 it queued the old copy's deletion, so every update with the
+  cameras ticked asked). Only an uninstall whose component the restarted service
+  still holds queues the deletion.
 
 Repair (`viewer/repair.inc`; SETTINGS > Installation > REPAIR, `--repair`): restores the hook from the copy in
 `bin`, removes `LSODiagnostic-hook.lua`, refreshes a development DLL / `viewer_path.txt`, appends a block to
 `autoexec.cfg` that adds "userhooks" / "server" to whatever is allowed (checked in DCS's Lua 5.1: other entries
 kept, nothing doubled), reinstalls a missing camera component, and reports DCS.exe's version against the
-DLL's last compatibility result (`[dcs]` in the ini, from `Header::compat`).
+DLL's last compatibility result (`[dcs]` in the ini, from `Header::compat`). DCS.exe is looked for in this order: the
+running DCS, the folder the viewer last saw it run from (`[dcs] path`, written while DCS runs), Eagle Dynamics'
+installer keys (HKCU, HKLM; `DCS World` and `DCS World OpenBeta`), Steam (the uninstall entry of app 223750, then
+`steamapps\common\DCSWorld` in each library of `libraryfolders.vdf`), `bin` then `bin-mt`. Found nowhere: the version
+the DLL reported at the last mission. Until 1.1.2 only the HKCU keys were read, so a Steam install got "DCS's
+installation was not found in the registry". `ILARTS.exe --test-dcs-find <file>` writes the places, what was found
+and the DCS line of the report (changes nothing else).
 
 Outputs (`viewer/outputs.inc`): Spout senders (Spout2 SDK's SpoutDX in `third_party/spout`, BSD) and virtual
 cameras (`vcam/`: ILARTSCam.dll, a Media Foundation media source per source for Windows 11's Frame Server,

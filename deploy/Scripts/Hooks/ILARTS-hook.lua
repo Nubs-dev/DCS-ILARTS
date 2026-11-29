@@ -151,7 +151,7 @@ local KEEP_PLAT = true
 -- the symbology the first time the LSO view opens. At mission start the hook switches to the LSO view
 -- (DCS command iCommandViewLndgOfficer, LAlt+F9), waits until the camera exists, then switches back to
 -- the cockpit (iCommandViewCockpit, F1) if you have an aircraft. You see the LSO view for about a second.
--- Values from Input.dll's command table (same values in 2.9.25.21123 and 2.9.31.29434), which stores value + 1 (iCommandNull is 1 there,
+-- Values from Input.dll's command table (same values in 2.9.25.21123, 2.9.31.29434 and 2.9.32.30490), which stores value + 1 (iCommandNull is 1 there,
 -- 0 in DCS): 132 - 1 / 8 - 1. (Sending 132 / 8 gave the Air Boss / external F2 view, 2026-11-09.)
 local AUTO_LSO_VIEW = true
 

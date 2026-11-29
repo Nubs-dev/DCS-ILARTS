@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "plat_cam.h"
 #include "ptz.h"
 #include "share.h"
@@ -20,13 +21,9 @@ namespace {
 
 constexpr double kDeg = 3.14159265358979323846 / 180.0;
 
-// Visualizer.dll 2.9.31.29434
-constexpr uintptr_t kCallRva = 0x1912C1;      // call +0xBCFC0 (the PLAT's picture source)
-constexpr uintptr_t kBuilderRva = 0xBCFC0;    // desc* builder(desc* out, unsigned index, const int* viewportId)
-constexpr uintptr_t kAssignRva = 0x184F10;    // desc& assign(desc* dst, const desc* src)
-constexpr uintptr_t kDtorRva = 0xBBD90;       // void destroy(desc*)
-constexpr uintptr_t kSlotsRva = 0x2E27E8;     // desc* (vector begin)
-constexpr uintptr_t kSlotCountRva = 0x2E27F0; // size_t
+// Visualizer.dll: addresses in dcs_build.h (visExtraCall = call visPlatSetup, the PLAT's picture source;
+// visPlatSetup = desc* builder(desc* out, unsigned index, const int* viewportId); visDescAssign = desc& assign(desc* dst,
+// const desc* src); visDescDtor = void destroy(desc*); visDescSlots = desc* vector begin, the size_t count at +8).
 constexpr size_t kDescSize = 0x330;
 constexpr size_t kSlotCount = 0x22;
 // descriptor fields
@@ -122,8 +119,8 @@ volatile ULONGLONG g_cockpitSeen[32] = {};
 volatile ULONGLONG g_cockpitTick = 0;
 
 unsigned CockpitSources() {
-    const unsigned char* slots = *reinterpret_cast<unsigned char* const*>(g_vis + kSlotsRva);
-    const size_t count = *reinterpret_cast<const size_t*>(g_vis + kSlotCountRva);
+    const unsigned char* slots = *reinterpret_cast<unsigned char* const*>(g_vis + Addr().visDescSlots);
+    const size_t count = *reinterpret_cast<const size_t*>(g_vis + (Addr().visDescSlots + 8));
     if (!slots || count < kSlotCount) return 0;
     unsigned m = 0;
     for (unsigned i = 0; i < 32; ++i)
@@ -202,8 +199,8 @@ void Inject(const void* platDesc, unsigned mask) {
         ++g_noShip;
         return;
     }
-    unsigned char* slots = *reinterpret_cast<unsigned char**>(g_vis + kSlotsRva);
-    const size_t count = *reinterpret_cast<size_t*>(g_vis + kSlotCountRva);
+    unsigned char* slots = *reinterpret_cast<unsigned char**>(g_vis + Addr().visDescSlots);
+    const size_t count = *reinterpret_cast<size_t*>(g_vis + (Addr().visDescSlots + 8));
     if (!slots || count < kSlotCount) return;
     for (int i = 0; i < kExtraCams; ++i) {
         if (!(mask & (1u << i))) continue;
@@ -362,7 +359,7 @@ void* BuilderWrap(void* out, unsigned index, const int* viewportId) {
 bool WriteRel(int32_t rel) {
     DWORD old = 0;
     if (!VirtualProtect(g_site, 5, PAGE_EXECUTE_READWRITE, &old)) return false;
-    memcpy(g_site + 1, &rel, 4);   // 4 bytes inside one cache line (+0x1912C2..C5): seen whole by the other thread
+    memcpy(g_site + 1, &rel, 4);   // 4 bytes inside one cache line (Resolve checks): seen whole by the other thread
     DWORD tmp = 0;
     VirtualProtect(g_site, 5, old, &tmp);
     FlushInstructionCache(GetCurrentProcess(), g_site, 5);
@@ -376,20 +373,25 @@ std::string Resolve() {
     if (!CompatOk()) return CompatWhy();
     unsigned char* base = reinterpret_cast<unsigned char*>(vis);
     unsigned char call[5];
-    if (!SafeRead(base + kCallRva, call, sizeof(call)) || call[0] != 0xE8) return "Visualizer+0x1912C1 is not the expected call";
+    if (!SafeRead(base + Addr().visExtraCall, call, sizeof(call)) || call[0] != 0xE8)
+        return At("Visualizer", Addr().visExtraCall) + " is not the expected call";
+    // The patch rewrites the call's 4-byte displacement while the render thread may run it: one cache line.
+    if (((Addr().visExtraCall + 1) & 63) > 60) return At("Visualizer", Addr().visExtraCall) + ": the call's displacement crosses a cache line";
     int32_t rel = 0;
     memcpy(&rel, call + 1, 4);
-    const unsigned char* target = base + kCallRva + 5 + rel;
-    if (target != base + kBuilderRva && !(g_installed && target == g_stub)) return "Visualizer+0x1912C1 does not call the PLAT view setup";
+    const unsigned char* target = base + Addr().visExtraCall + 5 + rel;
+    if (target != base + Addr().visPlatSetup && !(g_installed && target == g_stub))
+        return At("Visualizer", Addr().visExtraCall) + " does not call the PLAT view setup";
     // destructor: push rbx ; sub rsp,20h ; cmp qword [rcx+300h],0     assignment: starts with a mov / push
     unsigned char dt[6];
     const unsigned char dtExpect[6] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20};
-    if (!SafeRead(base + kDtorRva, dt, sizeof(dt)) || memcmp(dt, dtExpect, sizeof(dt)) != 0) return "Visualizer+0xBBD90 is not the expected code";
+    if (!SafeRead(base + Addr().visDescDtor, dt, sizeof(dt)) || memcmp(dt, dtExpect, sizeof(dt)) != 0)
+        return At("Visualizer", Addr().visDescDtor) + " is not the expected code";
     g_vis = base;
-    g_site = base + kCallRva;
-    g_builder = reinterpret_cast<BuilderFn>(base + kBuilderRva);
-    g_assign = reinterpret_cast<AssignFn>(base + kAssignRva);
-    g_dtor = reinterpret_cast<DtorFn>(base + kDtorRva);
+    g_site = base + Addr().visExtraCall;
+    g_builder = reinterpret_cast<BuilderFn>(base + Addr().visPlatSetup);
+    g_assign = reinterpret_cast<AssignFn>(base + Addr().visDescAssign);
+    g_dtor = reinterpret_cast<DtorFn>(base + Addr().visDescDtor);
     return "";
 }
 
@@ -413,9 +415,10 @@ std::string Install() {
     memcpy(&g_origRel, g_site + 1, 4);
     const long long rel = reinterpret_cast<intptr_t>(g_stub) - reinterpret_cast<intptr_t>(g_site + 5);
     if (rel < INT32_MIN || rel > INT32_MAX) return "stub out of rel32 range";
-    if (!WriteRel(static_cast<int32_t>(rel))) return "could not patch Visualizer+0x1912C1";
+    if (!WriteRel(static_cast<int32_t>(rel))) return "could not patch " + At("Visualizer", Addr().visExtraCall);
     g_installed = true;
-    Log("EXTRACAM installed: Visualizer+0x1912C1 calls the stub at %p (DCS's own builder first, then the cameras)", g_stub);
+    Log("EXTRACAM installed: %s calls the stub at %p (DCS's own builder first, then the cameras)",
+        At("Visualizer", Addr().visExtraCall).c_str(), g_stub);
     return "";
 }
 
@@ -534,7 +537,7 @@ bool ExtraCamsCockpitSource(int source) {
     const unsigned char* slots = nullptr;
     size_t count = 0;
     unsigned char valid = 0;
-    return SafeRead(base + kSlotsRva, &slots, sizeof(slots)) && SafeRead(base + kSlotCountRva, &count, sizeof(count)) && slots &&
+    return SafeRead(base + Addr().visDescSlots, &slots, sizeof(slots)) && SafeRead(base + (Addr().visDescSlots + 8), &count, sizeof(count)) && slots &&
            count >= kSlotCount && SafeRead(slots + static_cast<size_t>(source) * kDescSize + kOffValid, &valid, 1) && valid;
 }
 

@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -17,11 +18,11 @@
 namespace lsodiag {
 namespace {
 
-// NGModel.dll 2.9.31.29434 (same file in bin and bin-mt). See own_canopy.h and docs/FINDINGS.md.
-constexpr uintptr_t kVtblSlotRva = 0x5A100;  // NGModelLodsMT vtable (+0x5A008), slot 31 (+0xF8) = ParseMT2
-constexpr uintptr_t kParseRva = 0x3E030;     // NGModelLodsMT::ParseMT2 (exported)
-constexpr uintptr_t kFetchCallRva = 0x3DBE4; // call +0x37650 (per-LOD instance of the cookie), inside +0x3DAC0
-constexpr uintptr_t kFetchRva = 0x37650;     // (cookie slots, slot index, const args vector*, LOD root node, flag)
+// NGModel.dll (same file in bin and bin-mt; addresses in dcs_build.h, numbers in comments are 2.9.31.29434's). See
+// own_canopy.h and docs/FINDINGS.md. ngLodsVtbl: NGModelLodsMT vtable, slot 31 (+0xF8) = ngParse (ParseMT2, exported);
+// ngFetchCall: call ngFetch (per-LOD instance of the cookie: cookie slots, slot index, const args vector*, LOD root
+// node, flag).
+constexpr uintptr_t kParseSlot = 0xF8;
 constexpr unsigned char kParseHead[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
 constexpr unsigned char kFetchHead[] = {0x40, 0x56, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x40};
 // The model's LOD table (constructor +0x3BA10): 16 entries of 0x50 bytes at +0xA0, filled from entry 0 upward
@@ -950,23 +951,23 @@ std::string OwnCanopyInstall() {
     if (!CompatOk()) return CompatWhy();
     auto base = reinterpret_cast<unsigned char*>(ng);
     unsigned char head[sizeof(kParseHead)];
-    if (!SafeRead(base + kParseRva, head, sizeof(head)) || memcmp(head, kParseHead, sizeof(head)) != 0)
-        return "NGModel+0x3E030 is not the expected code";
+    if (!SafeRead(base + Addr().ngParse, head, sizeof(head)) || memcmp(head, kParseHead, sizeof(head)) != 0)
+        return At("NGModel", Addr().ngParse) + " is not the expected code";
     unsigned char fhead[sizeof(kFetchHead)];
-    if (!SafeRead(base + kFetchRva, fhead, sizeof(fhead)) || memcmp(fhead, kFetchHead, sizeof(fhead)) != 0)
-        return "NGModel+0x37650 is not the expected code";
-    void** slot = reinterpret_cast<void**>(base + kVtblSlotRva);
+    if (!SafeRead(base + Addr().ngFetch, fhead, sizeof(fhead)) || memcmp(fhead, kFetchHead, sizeof(fhead)) != 0)
+        return At("NGModel", Addr().ngFetch) + " is not the expected code";
+    void** slot = reinterpret_cast<void**>(base + (Addr().ngLodsVtbl + kParseSlot));
     void* cur = nullptr;
-    if (!SafeRead(slot, &cur, sizeof(cur)) || cur != base + kParseRva) return "NGModelLodsMT vtable slot 31 is not ParseMT2";
+    if (!SafeRead(slot, &cur, sizeof(cur)) || cur != base + Addr().ngParse) return "NGModelLodsMT vtable slot 31 is not ParseMT2";
     unsigned char call[5];
-    if (!SafeRead(base + kFetchCallRva, call, sizeof(call)) || call[0] != 0xE8) return "NGModel+0x3DBE4 is not a call";
+    if (!SafeRead(base + Addr().ngFetchCall, call, sizeof(call)) || call[0] != 0xE8) return At("NGModel", Addr().ngFetchCall) + " is not a call";
     int32_t rel = 0;
     memcpy(&rel, call + 1, 4);
-    if (base + kFetchCallRva + 5 + rel != base + kFetchRva) return "NGModel+0x3DBE4 calls something else";
+    if (base + Addr().ngFetchCall + 5 + rel != base + Addr().ngFetch) return At("NGModel", Addr().ngFetchCall) + " calls something else";
     ResetDiagnostics();
-    g_parse = reinterpret_cast<ParseFn>(base + kParseRva);
-    g_fetch = reinterpret_cast<FetchFn>(base + kFetchRva);
-    g_callSite = base + kFetchCallRva;
+    g_parse = reinterpret_cast<ParseFn>(base + Addr().ngParse);
+    g_fetch = reinterpret_cast<FetchFn>(base + Addr().ngFetch);
+    g_callSite = base + Addr().ngFetchCall;
     memcpy(g_callOrig, call, sizeof(call));
     if (!g_stub) {
         unsigned char* mem = AllocNear(g_callSite, 64);
@@ -987,15 +988,15 @@ std::string OwnCanopyInstall() {
     const int32_t r32 = static_cast<int32_t>(nrel);
     memcpy(nb + 1, &r32, 4);
     // The fetch redirect first (it does nothing until a parse for ILARTS's views runs), then the parse.
-    if (!Write5(g_callSite, g_callOrig, nb)) return "could not patch NGModel+0x3DBE4";
+    if (!Write5(g_callSite, g_callOrig, nb)) return "could not patch " + At("NGModel", Addr().ngFetchCall);
     if (!WritePtr(slot, reinterpret_cast<void*>(&ParseWrap))) {
         Write5(g_callSite, nb, g_callOrig);
         return "could not patch the NGModelLodsMT vtable";
     }
     g_vtblSlot = slot;
     g_installed = true;
-    Log("OWNCANOPY installed: NGModelLodsMT::ParseMT2 (vtable NGModel+0x5A100) -> wrapper, NGModel+0x3DBE4 (per-LOD "
-        "instance) -> stub %p", g_stub);
+    Log("OWNCANOPY installed: NGModelLodsMT::ParseMT2 (vtable %s) -> wrapper, %s (per-LOD instance) -> stub %p",
+        At("NGModel", Addr().ngLodsVtbl + kParseSlot).c_str(), At("NGModel", Addr().ngFetchCall).c_str(), g_stub);
     return "";
 }
 

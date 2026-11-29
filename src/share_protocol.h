@@ -114,13 +114,13 @@ struct Header {
     } cue;
 
     // Version 2 ----------------------------------------------------------------------------------------
-    // DCS compatibility (src/compat.h). state: 0 not checked yet, 1 the verified build, 2 another build
-    // whose code the DLL depends on is unchanged (runs normally), 3 not compatible (nothing installed: the
-    // viewer shows a warning instead of the feeds).
+    // DCS compatibility (src/compat.h). state: 0 not checked yet, 1 a supported build, 2 another build
+    // whose code the DLL depends on is the same as in a supported build (runs normally with its addresses),
+    // 3 not compatible (nothing installed: the viewer shows a warning instead of the feeds).
     struct Compat {
         uint32_t state;
         char dcsVersion[32];       // running DCS
-        char verifiedVersion[32];  // the build this release was made for
+        char verifiedVersion[32];  // states 1 / 2: the supported build in use; 3: the newest supported build
         char detail[160];          // what differs (state 3)
     } compat;
 

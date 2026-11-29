@@ -9,6 +9,7 @@
 //
 //   origin_split_test.exe ["C:\Program Files\Eagle Dynamics\DCS World"]
 #include "../src/origin_split.h"
+#include "../src/dcs_build.h"
 
 #include <windows.h>
 
@@ -348,21 +349,30 @@ void TestPatch(const std::wstring& dcs) {
         return;
     }
     auto base = reinterpret_cast<unsigned char*>(vis);
+    // The addresses of the installed build (the compatibility check picks it in DCS).
+    const DcsBuild* build = FindBuild(ModuleVersion(vis));
+    printf("  Visualizer.dll %s\n", ModuleVersion(vis).c_str());
+    CHECK(build != nullptr);
+    if (!build) return;
+    SelectBuild(build);
+    const DcsAddrs& A = build->a;
+    const uintptr_t kIat = A.visCollectIat, kSlot = A.visGraphObjVtbl + 8, kThunk = A.visCollectThunk, kGv = A.gvCollect;
+    const uintptr_t kRopeVt = A.enRopeVtbl, kRopeSlot = A.enRopeVtbl + 8, kRopeFn = A.enRopeFn, kRopeLea = A.enRopeVisible + 0xC;
     // What the loader would have written into the import slot.
     void* fn = reinterpret_cast<void*>(GetProcAddress(
         gv, "?collectRenderables@GraphSceneObject@Graphics@@UEAAXIPEAPEBUCollectionInfo@render@@QEB_NPEAPEAV?$vector@"
             "PEAUISceneRenderable@render@@V?$allocator@PEAUISceneRenderable@render@@@ed@@@ed@@AEAUILightProbeSampler@4@@Z"));
-    CHECK(fn == reinterpret_cast<unsigned char*>(gv) + 0xC8C0);
+    CHECK(fn == reinterpret_cast<unsigned char*>(gv) + kGv);
     // First with the import unresolved: refused (it must lead to GraphicsVista's function).
     std::string why = OriginSplitInstall();
     printf("  install with the import unresolved: %s\n", why.empty() ? "ok" : why.c_str());
     CHECK(!why.empty());
-    CHECK(PatchSlot(reinterpret_cast<void**>(base + 0x22E3E0), fn));
+    CHECK(PatchSlot(reinterpret_cast<void**>(base + kIat), fn));
     void* before = nullptr;
-    memcpy(&before, base + 0x23BF00, 8);
-    CHECK(before == base + 0x1D4EB3);
+    memcpy(&before, base + kSlot, 8);
+    CHECK(before == base + kThunk);
     unsigned char around[32];
-    memcpy(around, base + 0x23BEF0, 32);
+    memcpy(around, base + (kSlot - 0x10), 32);
     // enlight.dll not mapped yet: the models' patch alone, the cable's refused (logged).
     g_logs.clear();
     why = OriginSplitInstall();
@@ -371,13 +381,13 @@ void TestPatch(const std::wstring& dcs) {
     CHECK(CountLogs("NOT installed for SplineRopeParsable collectRenderables (arresting cables): enlight.dll not loaded") == 1);
     if (why.empty()) {
         void* slot = nullptr;
-        memcpy(&slot, base + 0x23BF00, 8);
+        memcpy(&slot, base + kSlot, 8);
         CHECK(slot == OriginSplitTestWrap());
-        CHECK(memcmp(base + 0x23BEF0, around, 16) == 0 && memcmp(base + 0x23BF08, around + 24, 8) == 0);
+        CHECK(memcmp(base + (kSlot - 0x10), around, 16) == 0 && memcmp(base + (kSlot + 8), around + 24, 8) == 0);
         OriginSplitRemove();
-        memcpy(&slot, base + 0x23BF00, 8);
+        memcpy(&slot, base + kSlot, 8);
         CHECK(slot == before);
-        CHECK(memcmp(base + 0x23BEF0, around, 32) == 0);
+        CHECK(memcmp(base + (kSlot - 0x10), around, 32) == 0);
     }
 
     printf("patch on enlight.dll:\n");
@@ -390,10 +400,10 @@ void TestPatch(const std::wstring& dcs) {
     }
     auto eb = reinterpret_cast<unsigned char*>(en);
     void* ropeBefore = nullptr;
-    memcpy(&ropeBefore, eb + 0x7FE10, 8);
-    CHECK(ropeBefore == eb + 0x63B50);
+    memcpy(&ropeBefore, eb + kRopeSlot, 8);
+    CHECK(ropeBefore == eb + kRopeFn);
     unsigned char ropeAround[32];
-    memcpy(ropeAround, eb + 0x7FE08, 32);
+    memcpy(ropeAround, eb + kRopeVt, 32);
     g_logs.clear();
     why = OriginSplitInstall();
     printf("  install both: %s\n", why.empty() ? "ok" : why.c_str());
@@ -402,26 +412,26 @@ void TestPatch(const std::wstring& dcs) {
     CHECK(CountLogs("NOT installed") == 0);
     void* slot = nullptr;
     if (why.empty()) {
-        memcpy(&slot, eb + 0x7FE10, 8);
+        memcpy(&slot, eb + kRopeSlot, 8);
         CHECK(slot == OriginSplitTestWrap(1));
-        memcpy(&slot, base + 0x23BF00, 8);
+        memcpy(&slot, base + kSlot, 8);
         CHECK(slot == OriginSplitTestWrap(0));
-        CHECK(memcmp(eb + 0x7FE08, ropeAround, 8) == 0 && memcmp(eb + 0x7FE18, ropeAround + 16, 16) == 0);
+        CHECK(memcmp(eb + kRopeVt, ropeAround, 8) == 0 && memcmp(eb + (kRopeVt + 0x10), ropeAround + 16, 16) == 0);
         // Installing again while installed: nothing changes.
         CHECK(OriginSplitInstall().empty());
-        memcpy(&slot, eb + 0x7FE10, 8);
+        memcpy(&slot, eb + kRopeSlot, 8);
         CHECK(slot == OriginSplitTestWrap(1));
         OriginSplitRemove();
-        memcpy(&slot, eb + 0x7FE10, 8);
+        memcpy(&slot, eb + kRopeSlot, 8);
         CHECK(slot == ropeBefore);
-        memcpy(&slot, base + 0x23BF00, 8);
+        memcpy(&slot, base + kSlot, 8);
         CHECK(slot == before);
-        CHECK(memcmp(eb + 0x7FE08, ropeAround, 32) == 0);
+        CHECK(memcmp(eb + kRopeVt, ropeAround, 32) == 0);
     }
 
     // The cable's code differs (the origin offset in `lea rdx,[rbx+50Ch]`): the cable is refused, the models' patch
     // still goes in.
-    unsigned char* lea = eb + 0x63CFB;
+    unsigned char* lea = eb + kRopeLea;
     DWORD old = 0;
     CHECK(VirtualProtect(lea, 1, PAGE_EXECUTE_READWRITE, &old));
     const unsigned char keep = *lea;
@@ -431,42 +441,42 @@ void TestPatch(const std::wstring& dcs) {
     why = OriginSplitInstall();
     printf("  install with the cable's code changed: %s\n", why.empty() ? "ok" : why.c_str());
     CHECK(why.empty());
-    CHECK(CountLogs("NOT installed for SplineRopeParsable collectRenderables (arresting cables): enlight+0x63B50 is not the "
-                    "expected code") == 1);
-    memcpy(&slot, eb + 0x7FE10, 8);
+    CHECK(CountLogs(("NOT installed for SplineRopeParsable collectRenderables (arresting cables): " + At("enlight", kRopeFn) +
+                     " is not the expected code").c_str()) == 1);
+    memcpy(&slot, eb + kRopeSlot, 8);
     CHECK(slot == ropeBefore);
-    memcpy(&slot, base + 0x23BF00, 8);
+    memcpy(&slot, base + kSlot, 8);
     CHECK(slot == OriginSplitTestWrap(0));
     OriginSplitRemove();
     *lea = keep;
 
     // The slot no longer holds the exported function (someone else's patch there): refused too, left alone.
-    void* other = eb + 0x63B51;
-    CHECK(PatchSlot(reinterpret_cast<void**>(eb + 0x7FE10), other));
+    void* other = eb + (kRopeFn + 1);
+    CHECK(PatchSlot(reinterpret_cast<void**>(eb + kRopeSlot), other));
     g_logs.clear();
     CHECK(OriginSplitInstall().empty());
-    CHECK(CountLogs("enlight+0x7FE10 does not hold SplineRopeParsable::collectRenderables") == 1);
-    memcpy(&slot, eb + 0x7FE10, 8);
+    CHECK(CountLogs((At("enlight", kRopeSlot) + " does not hold SplineRopeParsable::collectRenderables").c_str()) == 1);
+    memcpy(&slot, eb + kRopeSlot, 8);
     CHECK(slot == other);
     OriginSplitRemove();
-    CHECK(PatchSlot(reinterpret_cast<void**>(eb + 0x7FE10), ropeBefore));
+    CHECK(PatchSlot(reinterpret_cast<void**>(eb + kRopeSlot), ropeBefore));
 
     // Visualizer refusing (its import unresolved again): the cable's patch goes in alone and comes out again.
     void* resolved = nullptr;
-    memcpy(&resolved, base + 0x22E3E0, 8);
-    CHECK(PatchSlot(reinterpret_cast<void**>(base + 0x22E3E0), nullptr));
+    memcpy(&resolved, base + kIat, 8);
+    CHECK(PatchSlot(reinterpret_cast<void**>(base + kIat), nullptr));
     g_logs.clear();
     CHECK(OriginSplitInstall().empty());
     CHECK(CountLogs("NOT installed for GraphSceneObject collectRenderables (models)") == 1);
-    memcpy(&slot, eb + 0x7FE10, 8);
+    memcpy(&slot, eb + kRopeSlot, 8);
     CHECK(slot == OriginSplitTestWrap(1));
-    memcpy(&slot, base + 0x23BF00, 8);
+    memcpy(&slot, base + kSlot, 8);
     CHECK(slot == before);
     OriginSplitRemove();
-    memcpy(&slot, eb + 0x7FE10, 8);
+    memcpy(&slot, eb + kRopeSlot, 8);
     CHECK(slot == ropeBefore);
-    CHECK(PatchSlot(reinterpret_cast<void**>(base + 0x22E3E0), resolved));
-    CHECK(memcmp(eb + 0x7FE08, ropeAround, 32) == 0);
+    CHECK(PatchSlot(reinterpret_cast<void**>(base + kIat), resolved));
+    CHECK(memcmp(eb + kRopeVt, ropeAround, 32) == 0);
 }
 
 }  // namespace

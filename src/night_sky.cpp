@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -20,19 +21,19 @@
 namespace lsodiag {
 namespace {
 
-// SpaceRenderer.dll 2.9.31.29434 (same file in bin and bin-mt). See night_sky.h and docs/FINDINGS.md.
-constexpr uintptr_t kVtblSlotRva = 0xC500;   // celestial bodies renderable vtable +0xC4F8, slot 1
-constexpr uintptr_t kRenderRva = 0x32A0;     // its per-view call: (this, SceneRenderContext*)
-constexpr uintptr_t kStarDrawRva = 0x87D0;   // StarMaterial::draw(const StarObject&), exported
-constexpr uintptr_t kCallStarsRva = 0x6931;  // SpaceRendererInstance::draw: the stars
-constexpr uintptr_t kCallLayerRva = 0x69A5;  // ... the second star layer (drawn when instance +0x90 is set)
+// SpaceRenderer.dll (same file in bin and bin-mt; addresses in dcs_build.h, numbers in comments are 2.9.31.29434's).
+// See night_sky.h and docs/FINDINGS.md. spBodiesVtbl: the celestial bodies renderable vtable, slot 1 = spRender (its
+// per-view call: this, SceneRenderContext*); spStarDraw = StarMaterial::draw(const StarObject&), exported;
+// SpaceRendererInstance::draw calls it at spCallStars (the stars) and spCallLayer (the second star layer, drawn when
+// instance +0x90 is set).
 constexpr const char* kStarDrawName = "?draw@StarMaterial@Graphics@@QEAAXAEBUStarObject@2@@Z";
 // mov rax,rsp / save rbx rbp rsi rdi / push r14 / sub rsp,80h / mov rdi,rcx / mov rbx,rdx / mov rcx,[rcx+10h] /
-// test rcx,rcx / je (global instance path)
+// test rcx,rcx / je (global instance path, spGlobalPath: its displacement at kRenderHeadJe, checked by target)
 constexpr unsigned char kRenderHead[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48,
                                          0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x41, 0x56, 0x48, 0x81, 0xEC,
                                          0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0xDA, 0x48, 0x8B,
                                          0x49, 0x10, 0x48, 0x85, 0xC9, 0x0F, 0x84, 0x85, 0x00, 0x00, 0x00};
+constexpr size_t kRenderHeadJe = 43;
 constexpr unsigned char kStarDrawHead[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57,
                                            0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
                                            0x68, 0xA1, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00};
@@ -624,23 +625,26 @@ std::string NightSkyInstall() {
     if (!sr) return "SpaceRenderer.dll not loaded";
     if (!CompatOk()) return CompatWhy();
     auto base = reinterpret_cast<unsigned char*>(sr);
+    const DcsAddrs& a = Addr();
     unsigned char head[sizeof(kRenderHead)];
-    if (!SafeRead(base + kRenderRva, head, sizeof(head)) || memcmp(head, kRenderHead, sizeof(head)) != 0)
-        return "SpaceRenderer+0x32A0 is not the expected code";
+    int32_t je = 0;
+    if (!SafeRead(base + a.spRender, head, sizeof(head)) || !CodeMatches(base + a.spRender, kRenderHead, sizeof(head), {kRenderHeadJe}) ||
+        (memcpy(&je, head + kRenderHeadJe, 4), a.spRender + kRenderHeadJe + 4 + je != a.spGlobalPath))
+        return At("SpaceRenderer", a.spRender) + " is not the expected code";
     unsigned char shead[sizeof(kStarDrawHead)];
-    if (!SafeRead(base + kStarDrawRva, shead, sizeof(shead)) || memcmp(shead, kStarDrawHead, sizeof(shead)) != 0)
-        return "SpaceRenderer+0x87D0 is not the expected code";
-    if (reinterpret_cast<unsigned char*>(GetProcAddress(sr, kStarDrawName)) != base + kStarDrawRva)
-        return "StarMaterial::draw is not at SpaceRenderer+0x87D0";
-    void** slot = reinterpret_cast<void**>(base + kVtblSlotRva);
+    if (!SafeRead(base + a.spStarDraw, shead, sizeof(shead)) || memcmp(shead, kStarDrawHead, sizeof(shead)) != 0)
+        return At("SpaceRenderer", a.spStarDraw) + " is not the expected code";
+    if (reinterpret_cast<unsigned char*>(GetProcAddress(sr, kStarDrawName)) != base + a.spStarDraw)
+        return "StarMaterial::draw is not at " + At("SpaceRenderer", a.spStarDraw);
+    void** slot = reinterpret_cast<void**>(base + a.spBodiesVtbl + 8);
     void* cur = nullptr;
-    if (!SafeRead(slot, &cur, sizeof(cur)) || cur != base + kRenderRva) return "the renderable vtable slot is not +0x32A0";
-    const uintptr_t sites[2] = {kCallStarsRva, kCallLayerRva};
+    if (!SafeRead(slot, &cur, sizeof(cur)) || cur != base + a.spRender) return "the renderable vtable slot is not " + At("", a.spRender);
+    const uintptr_t sites[2] = {a.spCallStars, a.spCallLayer};
     unsigned char orig[2][5];
     for (int i = 0; i < 2; ++i)
-        if (!CallsTo(base + sites[i], base + kStarDrawRva, orig[i])) return "a StarMaterial::draw call is not as expected";
-    g_render = reinterpret_cast<RenderFn>(base + kRenderRva);
-    g_starDraw = reinterpret_cast<StarDrawFn>(base + kStarDrawRva);
+        if (!CallsTo(base + sites[i], base + a.spStarDraw, orig[i])) return "a StarMaterial::draw call is not as expected";
+    g_render = reinterpret_cast<RenderFn>(base + a.spRender);
+    g_starDraw = reinterpret_cast<StarDrawFn>(base + a.spStarDraw);
     // the effect proxy (square points); without it the stars are drawn at DCS's size
     if (!MakeProxyCode()) Log("NIGHTSKY no memory for the effect proxy: stars at DCS's size");
     if (!g_stub) {
@@ -689,9 +693,8 @@ std::string NightSkyInstall() {
     AcquireSRWLockExclusive(&g_listLock);
     for (auto& l : g_lists) l = VertList{};
     ReleaseSRWLockExclusive(&g_listLock);
-    Log("NIGHTSKY installed: SpaceRenderer renderable (vtable +0xC500) -> wrapper, StarMaterial::draw calls +0x6931 / +0x69A5 -> "
-        "stub %p",
-        g_stub);
+    Log("NIGHTSKY installed: SpaceRenderer renderable (vtable %s) -> wrapper, StarMaterial::draw calls %s / %s -> stub %p",
+        At("", a.spBodiesVtbl + 8).c_str(), At("", a.spCallStars).c_str(), At("", a.spCallLayer).c_str(), g_stub);
     return "";
 }
 

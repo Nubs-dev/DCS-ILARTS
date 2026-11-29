@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -16,36 +17,34 @@
 namespace lsodiag {
 namespace {
 
-// Visualizer.dll 2.9.31.29434. GraphSceneObject (RTTI .?AVGraphSceneObject@Graphics@@, its ISceneParsable part at
-// +0x48) has its vtable for that part at +0x23BEF8 (complete object locator +0x256548 just before it): [0] +0x11F428,
-// [1] +0x1D4EB3 = collectRenderables, [2] +0x8F8A0, [3] +0x9F680. +0x1D4EB3 is `jmp [rip+X]` through the import
-// slot +0x22E3E0 of GraphicsVista's ?collectRenderables@GraphSceneObject@Graphics@@... (export +0xC8C0); it is the
-// only reference to that import, and Visualizer is the only module importing it.
+// Visualizer.dll (addresses: dcs_build.h; the numbers below are 2.9.31.29434's). GraphSceneObject (RTTI
+// .?AVGraphSceneObject@Graphics@@, its ISceneParsable part at +0x48) has its vtable for that part at visGraphObjVtbl
+// (+0x23BEF8, complete object locator +0x256548 just before it): [0] +0x11F428, [1] visCollectThunk (+0x1D4EB3) =
+// collectRenderables, [2] +0x8F8A0, [3] +0x9F680. visCollectThunk is `jmp [rip+X]` through the import slot
+// visCollectIat (+0x22E3E0) of GraphicsVista's ?collectRenderables@GraphSceneObject@Graphics@@... (export gvCollect,
+// +0xC8C0); it is the only reference to that import, and Visualizer is the only module importing it.
 // Scene.dll calls it per object at +0xEF5B / +0xF95B: `mov r10,[vtable+8] ... call r10` with
 // (this, n, CollectionInfo const** infos, bool const* flags, vector<ISceneRenderable*>** outs, ILightProbeSampler&).
-constexpr uintptr_t kSlotRva = 0x23BF00;
-constexpr uintptr_t kThunkRva = 0x1D4EB3;
-constexpr uintptr_t kIatRva = 0x22E3E0;
-constexpr unsigned char kThunk[] = {0xFF, 0x25, 0x27, 0x95, 0x05, 0x00};   // jmp [rip+0x59527] -> +0x22E3E0
 constexpr const char* kCollectName =
     "?collectRenderables@GraphSceneObject@Graphics@@UEAAXIPEAPEBUCollectionInfo@render@@QEB_NPEAPEAV?$vector@"
     "PEAUISceneRenderable@render@@V?$allocator@PEAUISceneRenderable@render@@@ed@@@ed@@AEAUILightProbeSampler@4@@Z";
-// GraphicsVista.dll +0xC8C0 (same build): `mov rax,[r8]` (infos[0]) at +0xC93D, then the object's position minus
-// infos[0]'s origin: movss [rax+0x514] / [rax+0x510] / [rax+0x50C] at +0xC9AC / +0xC9C0 / +0xC9D4. That one position
-// goes to the model's ParseMT2 (+0xD4CE) and to the per-collection "dot" test for every collection of the call.
-constexpr uintptr_t kGvFnRva = 0xC8C0;
+// GraphicsVista.dll gvCollect (+0xC8C0): `mov rax,[r8]` (infos[0]) at +0x7D, then the object's position minus
+// infos[0]'s origin: movss [rax+0x514] / [rax+0x510] / [rax+0x50C] at +0xEC / +0x100 / +0x114. That one position
+// goes to the model's ParseMT2 (+0xC0E) and to the per-collection "dot" test for every collection of the call.
+// Code checked: each entry is an offset from a function of the address table.
 struct CodeBytes {
-    uintptr_t rva;
+    uintptr_t DcsAddrs::*fn;
+    uintptr_t off;
     unsigned char b[8];
     size_t n;
 };
 constexpr CodeBytes kGvCode[] = {
-    {0xC93D, {0x49, 0x8B, 0x00}, 3},                                        // mov rax,[r8]
-    {0xC9AC, {0xF3, 0x0F, 0x10, 0x80, 0x14, 0x05, 0x00, 0x00}, 8},          // movss xmm0,[rax+514h]
-    {0xC9C0, {0xF3, 0x0F, 0x10, 0x88, 0x10, 0x05, 0x00, 0x00}, 8},          // movss xmm1,[rax+510h]
-    {0xC9D4, {0xF3, 0x0F, 0x10, 0x80, 0x0C, 0x05, 0x00, 0x00}, 8},          // movss xmm0,[rax+50Ch]
+    {&DcsAddrs::gvCollect, 0x7D, {0x49, 0x8B, 0x00}, 3},                                 // mov rax,[r8]
+    {&DcsAddrs::gvCollect, 0xEC, {0xF3, 0x0F, 0x10, 0x80, 0x14, 0x05, 0x00, 0x00}, 8},   // movss xmm0,[rax+514h]
+    {&DcsAddrs::gvCollect, 0x100, {0xF3, 0x0F, 0x10, 0x88, 0x10, 0x05, 0x00, 0x00}, 8},  // movss xmm1,[rax+510h]
+    {&DcsAddrs::gvCollect, 0x114, {0xF3, 0x0F, 0x10, 0x80, 0x0C, 0x05, 0x00, 0x00}, 8},  // movss xmm0,[rax+50Ch]
 };
-// enlight.dll 2.9.31.29434. SplineRopeParsable (RTTI .?AVSplineRopeParsable@enlight@@, ISceneParsable at +0): the
+// enlight.dll (2.9.31.29434 addresses). SplineRopeParsable (RTTI .?AVSplineRopeParsable@enlight@@, ISceneParsable at +0): the
 // arresting cable while it is engaged - Transport.dll's woShip::initArrestingGears (+0x149360) creates its
 // SplineRopeProxy (ship +0x16B8), the arresting gear update (+0x15A1F9) feeds it the cable's points in world space
 // (updateParams), hide() when the cable rests (the static wires are part of the carrier model). Its vtable is the
@@ -54,31 +53,30 @@ constexpr CodeBytes kGvCode[] = {
 // one that sees the cable (+0x63CEF, again +0x63DCD for the shadow path) computes the cable's points ONCE per call:
 // +0x63550 (rope, &infos[i]->origin +0x50C) = each double point minus that float origin (+0x63620 / +0x63637 /
 // +0x6364E), in frame memory; that one array goes into every collection's renderable. Same bug as above.
-constexpr uintptr_t kRopeVtRva = 0x7FE08;
-constexpr uintptr_t kRopeSlotRva = 0x7FE10;
-constexpr uintptr_t kRopeFnRva = 0x63B50;
+// enRopeVtbl (+0x7FE08), enRopeFn (+0x63B50), enRopeVisible (+0x63CEF), enRopeShadow (+0x63DCD), enRopePoints
+// (+0x63550), enRopeMinus (+0x63620).
 constexpr const char* kRopeVtName = "??_7SplineRopeParsable@enlight@@6B@";
 constexpr const char* kRopeCollectName =
     "?collectRenderables@SplineRopeParsable@enlight@@UEAAXIPEAPEBUCollectionInfo@render@@QEB_NPEAPEAV?$vector@"
     "PEAUISceneRenderable@render@@V?$allocator@PEAUISceneRenderable@render@@@ed@@@ed@@AEAUILightProbeSampler@4@@Z";
 constexpr CodeBytes kRopeCode[] = {
-    {0x63B50, {0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20}, 7},               // mov rax,rsp; mov [rax+20h],r9
-    {0x63BE0, {0x49, 0x8B, 0x1C, 0x0F}, 4},                                 // mov rbx,[r15+rcx] (infos[i])
-    {0x63CEF, {0x4D, 0x85, 0xED, 0x75, 0x13, 0x48, 0x8B, 0x4E}, 8},         // test r13,r13; jne; mov rcx,[rsi+8]
-    {0x63CF8, {0x48, 0x8D, 0x93, 0x0C, 0x05, 0x00, 0x00, 0xE8}, 8},         // lea rdx,[rbx+50Ch]; call +0x63550
-    {0x63DCD, {0x4D, 0x85, 0xED, 0x75, 0x13, 0x48, 0x8B, 0x4E}, 8},         // the same for the shadow path
-    {0x63DD6, {0x48, 0x8D, 0x93, 0x0C, 0x05, 0x00, 0x00, 0xE8}, 8},
-    {0x63620, {0xF3, 0x0F, 0x10, 0x46, 0x04}, 5},                           // movss xmm0,[rsi+4]
-    {0x63637, {0xF3, 0x0F, 0x10, 0x56, 0x08}, 5},                           // movss xmm2,[rsi+8]
-    {0x6364E, {0xF3, 0x0F, 0x10, 0x0E}, 4},                                 // movss xmm1,[rsi]
+    {&DcsAddrs::enRopeFn, 0, {0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20}, 7},              // mov rax,rsp; mov [rax+20h],r9
+    {&DcsAddrs::enRopeLoop, 0, {0x49, 0x8B, 0x1C, 0x0F}, 4},                              // mov rbx,[r15+rcx] (infos[i])
+    {&DcsAddrs::enRopeVisible, 0, {0x4D, 0x85, 0xED, 0x75, 0x13, 0x48, 0x8B, 0x4E}, 8},   // test r13,r13; jne; mov rcx,[rsi+8]
+    {&DcsAddrs::enRopeVisible, 9, {0x48, 0x8D, 0x93, 0x0C, 0x05, 0x00, 0x00, 0xE8}, 8},   // lea rdx,[rbx+50Ch]; call enRopePoints
+    {&DcsAddrs::enRopeShadow, 0, {0x4D, 0x85, 0xED, 0x75, 0x13, 0x48, 0x8B, 0x4E}, 8},    // the same for the shadow path
+    {&DcsAddrs::enRopeShadow, 9, {0x48, 0x8D, 0x93, 0x0C, 0x05, 0x00, 0x00, 0xE8}, 8},
+    {&DcsAddrs::enRopeMinus, 0, {0xF3, 0x0F, 0x10, 0x46, 0x04}, 5},                       // movss xmm0,[rsi+4]
+    {&DcsAddrs::enRopeMinus, 0x17, {0xF3, 0x0F, 0x10, 0x56, 0x08}, 5},                    // movss xmm2,[rsi+8]
+    {&DcsAddrs::enRopeMinus, 0x2E, {0xF3, 0x0F, 0x10, 0x0E}, 4},                          // movss xmm1,[rsi]
 };
+constexpr uintptr_t kRopeCallOff = 0x10;   // enRopeVisible / enRopeShadow + 0x10: call enRopePoints
 constexpr size_t kOriginOffset = 0x50C;   // CollectionInfo: float3 origin (0x10 header + SceneRenderContext +0x4FC)
 constexpr unsigned kMaxInfos = 256;
 constexpr int kMaxGroups = 4;
 // For the log: the GraphSceneObject's Model* (ModelPtr) at -0x30 from the ISceneParsable part; an NGModelLodsMT
-// (vtable NGModel.dll +0x5A008) has its name as an ed::string at +0x10 (capacity +0x28).
+// (vtable NGModel.dll ngLodsVtbl) has its name as an ed::string at +0x10 (capacity +0x28).
 constexpr ptrdiff_t kModelPtrOffset = -0x30;
-constexpr uintptr_t kNgVtableRva = 0x5A008;
 constexpr size_t kModelName = 0x10;
 constexpr int kModelsPerEpisode = 6;   // per-object lines per far-view episode (models and cables together)
 constexpr ULONGLONG kEpisodeGapMs = 60000;   // a new far-view episode (new model lines) at most once a minute
@@ -91,15 +89,15 @@ using CollectFn = void (*)(void* self, unsigned n, const void* const* infos, con
 enum { kModel = 0, kRope = 1, kTargets = 2 };
 struct Target {
     const char* what;    // in the log lines
-    const char* where;   // the patched slot, for the install lines
+    std::string where;   // the patched slot, for the install lines
     void** slot;
     CollectFn orig;
     bool installed;
     volatile long long mixed, split;   // totals, per class
 };
 Target g_t[kTargets] = {
-    {"GraphSceneObject collectRenderables (models)", "Visualizer+0x23BF00", nullptr, nullptr, false, 0, 0},
-    {"SplineRopeParsable collectRenderables (arresting cables)", "enlight+0x7FE10", nullptr, nullptr, false, 0, 0},
+    {"GraphSceneObject collectRenderables (models)", "", nullptr, nullptr, false, 0, 0},
+    {"SplineRopeParsable collectRenderables (arresting cables)", "", nullptr, nullptr, false, 0, 0},
 };
 bool g_installed = false;
 const void* g_ngVtable = nullptr;
@@ -320,10 +318,10 @@ void CollectWrap(void* self, unsigned n, const void* const* infos, const bool* f
 
 constexpr CollectFn kWrappers[kTargets] = {&CollectWrap<kModel>, &CollectWrap<kRope>};
 
-bool CodeMatches(const unsigned char* base, const CodeBytes* code, size_t count) {
+bool BytesMatch(const unsigned char* base, const CodeBytes* code, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         unsigned char b[8];
-        if (!SafeRead(base + code[i].rva, b, code[i].n) || memcmp(b, code[i].b, code[i].n) != 0) return false;
+        if (!SafeRead(base + Addr().*code[i].fn + code[i].off, b, code[i].n) || memcmp(b, code[i].b, code[i].n) != 0) return false;
     }
     return true;
 }
@@ -350,24 +348,30 @@ std::string InstallModel() {
     HMODULE vis = GetModuleHandleW(L"Visualizer.dll");
     if (!vis) return "Visualizer.dll not loaded";
     auto base = reinterpret_cast<unsigned char*>(vis);
-    unsigned char th[sizeof(kThunk)];
-    if (!SafeRead(base + kThunkRva, th, sizeof(th)) || memcmp(th, kThunk, sizeof(th)) != 0)
-        return "Visualizer+0x1D4EB3 is not the expected import thunk";
-    void** slot = reinterpret_cast<void**>(base + kSlotRva);
+    const DcsAddrs& a = Addr();
+    unsigned char th[6];   // jmp [rip+X] -> visCollectIat
+    int32_t disp = 0;
+    if (!SafeRead(base + a.visCollectThunk, th, sizeof(th)) || th[0] != 0xFF || th[1] != 0x25 ||
+        (memcpy(&disp, th + 2, 4), a.visCollectThunk + 6 + disp != a.visCollectIat))
+        return At("Visualizer", a.visCollectThunk) + " is not the expected import thunk";
+    const uintptr_t slotRva = a.visGraphObjVtbl + 8;
+    void** slot = reinterpret_cast<void**>(base + slotRva);
     void* cur = nullptr;
-    if (!SafeRead(slot, &cur, sizeof(cur)) || cur != base + kThunkRva)
-        return "Visualizer+0x23BF00 does not hold GraphSceneObject::collectRenderables";
+    if (!SafeRead(slot, &cur, sizeof(cur)) || cur != base + a.visCollectThunk)
+        return At("Visualizer", slotRva) + " does not hold GraphSceneObject::collectRenderables";
     if (HMODULE gv = GetModuleHandleW(L"GraphicsVista.dll")) {
         // In DCS the import is resolved: it must lead to the function whose code this relies on.
         auto gvBase = reinterpret_cast<unsigned char*>(gv);
         void* fn = reinterpret_cast<void*>(GetProcAddress(gv, kCollectName));
         void* iat = nullptr;
-        if (!fn || fn != gvBase + kGvFnRva) return "GraphicsVista does not export collectRenderables at +0xC8C0";
-        if (!SafeRead(base + kIatRva, &iat, sizeof(iat)) || iat != fn) return "Visualizer's import does not lead to GraphicsVista+0xC8C0";
-        if (!CodeMatches(gvBase, kGvCode, _countof(kGvCode))) return "GraphicsVista+0xC8C0 is not the expected code";
+        if (!fn || fn != gvBase + a.gvCollect) return "GraphicsVista does not export collectRenderables at " + At("GraphicsVista", a.gvCollect);
+        if (!SafeRead(base + a.visCollectIat, &iat, sizeof(iat)) || iat != fn)
+            return "Visualizer's import does not lead to " + At("GraphicsVista", a.gvCollect);
+        if (!BytesMatch(gvBase, kGvCode, _countof(kGvCode))) return At("GraphicsVista", a.gvCollect) + " is not the expected code";
     }
-    if (HMODULE ng = GetModuleHandleW(L"NGModel.dll")) g_ngVtable = reinterpret_cast<unsigned char*>(ng) + kNgVtableRva;
-    if (!Patch(kModel, slot, cur)) return "could not write Visualizer+0x23BF00";
+    if (HMODULE ng = GetModuleHandleW(L"NGModel.dll")) g_ngVtable = reinterpret_cast<unsigned char*>(ng) + a.ngLodsVtbl;
+    g_t[kModel].where = At("Visualizer", slotRva);
+    if (!Patch(kModel, slot, cur)) return "could not write " + g_t[kModel].where;
     return "";
 }
 
@@ -376,18 +380,21 @@ std::string InstallRope() {
     HMODULE en = GetModuleHandleW(L"enlight.dll");
     if (!en) return "enlight.dll not loaded";
     auto base = reinterpret_cast<unsigned char*>(en);
-    if (reinterpret_cast<unsigned char*>(GetProcAddress(en, kRopeVtName)) != base + kRopeVtRva)
-        return "enlight does not export the SplineRopeParsable vtable at +0x7FE08";
+    const DcsAddrs& a = Addr();
+    if (reinterpret_cast<unsigned char*>(GetProcAddress(en, kRopeVtName)) != base + a.enRopeVtbl)
+        return "enlight does not export the SplineRopeParsable vtable at " + At("enlight", a.enRopeVtbl);
     void* fn = reinterpret_cast<void*>(GetProcAddress(en, kRopeCollectName));
-    if (fn != base + kRopeFnRva) return "enlight does not export SplineRopeParsable::collectRenderables at +0x63B50";
-    void** slot = reinterpret_cast<void**>(base + kRopeSlotRva);
+    if (fn != base + a.enRopeFn) return "enlight does not export SplineRopeParsable::collectRenderables at " + At("enlight", a.enRopeFn);
+    const uintptr_t slotRva = a.enRopeVtbl + 8;
+    void** slot = reinterpret_cast<void**>(base + slotRva);
     void* cur = nullptr;
     if (!SafeRead(slot, &cur, sizeof(cur)) || cur != fn)
-        return "enlight+0x7FE10 does not hold SplineRopeParsable::collectRenderables";
-    if (!CodeMatches(base, kRopeCode, _countof(kRopeCode)) || !CallsTo(base, 0x63CFF, 0x63550) ||
-        !CallsTo(base, 0x63DDD, 0x63550))
-        return "enlight+0x63B50 is not the expected code";
-    if (!Patch(kRope, slot, cur)) return "could not write enlight+0x7FE10";
+        return At("enlight", slotRva) + " does not hold SplineRopeParsable::collectRenderables";
+    if (!BytesMatch(base, kRopeCode, _countof(kRopeCode)) || !CallsTo(base, a.enRopeVisible + kRopeCallOff, a.enRopePoints) ||
+        !CallsTo(base, a.enRopeShadow + kRopeCallOff, a.enRopePoints))
+        return At("enlight", a.enRopeFn) + " is not the expected code";
+    g_t[kRope].where = At("enlight", slotRva);
+    if (!Patch(kRope, slot, cur)) return "could not write " + g_t[kRope].where;
     return "";
 }
 
@@ -407,7 +414,7 @@ std::string OriginSplitInstall() {
     for (int t = 0; t < kTargets; ++t) {
         if (g_t[t].installed)
             Log("PLATORIGIN object split installed: %s (%s) -> wrapper; an object call whose collections carry different "
-                "origins is split per origin", g_t[t].where, g_t[t].what);
+                "origins is split per origin", g_t[t].where.c_str(), g_t[t].what);
         else
             Log("PLATORIGIN object split NOT installed for %s: %s", g_t[t].what, why[t].c_str());
     }

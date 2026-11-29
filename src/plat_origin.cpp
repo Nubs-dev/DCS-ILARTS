@@ -3,6 +3,7 @@
 #include "clouds_probe.h"
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 #include "extra_cams.h"
 #include "night_sky.h"
@@ -30,7 +31,7 @@ namespace {
 // View setup: (view, camera, const Vec3d* origin, a4, 4 stack args). Camera position (Vec3d) at
 // camera+0x60. It builds the view matrix from camera - origin, the culling planes, and calls +0x14FA0
 // with float(origin). Hooked to observe only (which views are the PLAT's, how far their origin is).
-constexpr uintptr_t kSetupRva = 0x14940;
+// srViewSetup (dcs_build.h; numbers in the comments here are 2.9.31.29434's).
 // mov rax,rsp / mov [rax+18h],rbx / push rbp / push rsi / push rdi / push r14 / push r15
 constexpr unsigned char kPrologue[] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55,
                                        0x56, 0x57, 0x41, 0x56, 0x41, 0x57};
@@ -51,7 +52,7 @@ constexpr int kMaxSwapped = 8;
 constexpr size_t kMaxEntries = 256;
 // Return address of the view setup call for picture sources (cockpit TV displays, PLAT, extra cameras):
 // buildRenderGraph's loop over DCSFrameDesc+0x1078 (0x330 bytes each) calls +0x14940 at +0x24FBE.
-constexpr uintptr_t kExtraViewSetupRet = 0x24FC3;
+uintptr_t g_extraViewSetupRet = 0;   // srExtraViewRet, set at install
 // Only replace when the main camera is this far from the PLAT; below it the stock placement steps are at most
 // 3.9 mm (70 km clears the 65.5 km float step boundary). It was raised from 500 m after the "ghost carrier"
 // (run 2026-11-10 02:5x, player 2-13 km away: the PLAT's LOD 0 carrier flickering next to the player's camera),
@@ -70,8 +71,7 @@ constexpr ULONGLONG kStaleMs = 2000;     // PLAT position older than this: no ma
 //  - buildRenderGraph (+0x24650): snaps inline and passes the float origin to +0x1F3F0 at +0x2474A.
 // While enabled and the main camera is far from the PLAT camera, both get an origin next to the PLAT
 // camera instead - for the WHOLE frame, so the main view then has the precision problem (experiment).
-constexpr uintptr_t kSnapCallRva = 0x1F881, kSnapFnRva = 0x108D0;
-constexpr uintptr_t kFrameCallRva = 0x2474A, kFrameFnRva = 0x1F3F0;
+// srSnapCall (call srSnapFn), srFrameCall (call srFrameFn).
 constexpr size_t kDescMainCam = 0x80;
 // Per-view mode. Visualizer calls the exported DCSSceneRenderer::buildRenderGraph itself (not through
 // prepareRenderGraph - run 2026-11-10 00:37), then has the scene (Scene.dll, ISceneObjectsProvider)
@@ -316,7 +316,7 @@ void BuildWrap(void* self, const void* desc) {
 uint64_t Wrap(void* view, const void* cam, const double* origin, void* a4, uint64_t a5, uint64_t a6, uint64_t a7,
               uint64_t a8) {
     InterlockedIncrement64(&g_calls);
-    if (cam && g_srBase && reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_srBase == kExtraViewSetupRet) {
+    if (cam && g_srBase && reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_srBase == g_extraViewSetupRet) {
         // A picture source's view (cockpit TV displays, the PLAT, the extra cameras). The PLAT's and the extra
         // cameras' are ILARTS's views: own_canopy.h draws your aircraft there as seen from outside, night_sky.h
         // takes the stars out of them.
@@ -588,12 +588,14 @@ std::string PlatOriginInstall() {
     if (!sr) return "SceneRenderer.dll not loaded";
     if (!CompatOk()) return CompatWhy();
     auto base = reinterpret_cast<unsigned char*>(sr);
+    const DcsAddrs& a = Addr();
     g_srBase = reinterpret_cast<uintptr_t>(base);
-    unsigned char* entry = base + kSetupRva;
+    g_extraViewSetupRet = a.srExtraViewRet;
+    unsigned char* entry = base + a.srViewSetup;
     if ((reinterpret_cast<uintptr_t>(entry) & 7) != 0) return "entry not 8-byte aligned";
     unsigned char pro[sizeof(kPrologue)];
     if (!SafeRead(entry, pro, sizeof(pro)) || memcmp(pro, kPrologue, sizeof(pro)) != 0)
-        return "SceneRenderer+0x14940 is not the expected function";
+        return At("SceneRenderer", a.srViewSetup) + " is not the expected function";
     // [0..20]  trampoline: stolen 7 bytes + jmp [entry+7]
     // [32..45] jump to Wrap   [48..61] jump to SnapWrap   [64..77] jump to FrameWrap
     unsigned char* mem = AllocNear(entry, 96);
@@ -609,8 +611,8 @@ std::string PlatOriginInstall() {
     if (!VirtualProtect(mem, 96, PAGE_EXECUTE_READ, &old)) return "VirtualProtect (stubs) failed";
     FlushInstructionCache(GetCurrentProcess(), mem, 96);
     g_tramp = reinterpret_cast<SetupFn>(mem);
-    g_snapFn = reinterpret_cast<SnapFn>(base + kSnapFnRva);
-    g_frameFn = reinterpret_cast<FrameFn>(base + kFrameFnRva);
+    g_snapFn = reinterpret_cast<SnapFn>(base + a.srSnapFn);
+    g_frameFn = reinterpret_cast<FrameFn>(base + a.srFrameFn);
     // New first qword: jmp rel32 (5) + nop nop (2) + original 8th byte (push rbp).
     memcpy(&g_origQword, entry, 8);
     unsigned char q[8];
@@ -623,20 +625,20 @@ std::string PlatOriginInstall() {
     unsigned long long patched;
     memcpy(&patched, q, 8);
     g_entry = entry;
-    if (!SwapQword(entry, g_origQword, patched)) return "could not patch SceneRenderer+0x14940";
+    if (!SwapQword(entry, g_origQword, patched)) return "could not patch " + At("SceneRenderer", a.srViewSetup);
     g_installed = true;
-    Log("PLATORIGIN installed: SceneRenderer+0x14940 (view setup, observe) -> wrapper (trampoline %p)", mem);
-    std::string a = PatchCall(base, kSnapCallRva, kSnapFnRva, mem + 48, g_snapPatch);
-    std::string b = a.empty() ? PatchCall(base, kFrameCallRva, kFrameFnRva, mem + 64, g_framePatch) : "skipped";
-    std::string c = a.empty() && b.empty() ? PatchBuildImport(sr) : "skipped";
-    if (!a.empty() || !b.empty() || !c.empty()) {
+    Log("PLATORIGIN installed: %s (view setup, observe) -> wrapper (trampoline %p)", At("SceneRenderer", a.srViewSetup).c_str(), mem);
+    std::string ws = PatchCall(base, a.srSnapCall, a.srSnapFn, mem + 48, g_snapPatch);
+    std::string wf = ws.empty() ? PatchCall(base, a.srFrameCall, a.srFrameFn, mem + 64, g_framePatch) : "skipped";
+    std::string wi = ws.empty() && wf.empty() ? PatchBuildImport(sr) : "skipped";
+    if (!ws.empty() || !wf.empty() || !wi.empty()) {
         UnpatchCall(g_snapPatch);
         UnpatchCall(g_framePatch);
-        Log("PLATORIGIN origin hooks NOT installed: +0x1F881 %s / +0x2474A %s / buildRenderGraph import %s",
-            a.empty() ? "ok" : a.c_str(), b.empty() ? "ok" : b.c_str(), c.empty() ? "ok" : c.c_str());
+        Log("PLATORIGIN origin hooks NOT installed: %s %s / %s %s / buildRenderGraph import %s", At("", a.srSnapCall).c_str(),
+            ws.empty() ? "ok" : ws.c_str(), At("", a.srFrameCall).c_str(), wf.empty() ? "ok" : wf.c_str(), wi.empty() ? "ok" : wi.c_str());
     } else {
-        Log("PLATORIGIN installed: frame origin at SceneRenderer+0x1F881 (buildRenderGraph) and +0x2474A (aux "
-            "buffers only), Visualizer's buildRenderGraph import -> wrapper (collection patch)");
+        Log("PLATORIGIN installed: frame origin at %s (buildRenderGraph) and %s (aux buffers only), Visualizer's "
+            "buildRenderGraph import -> wrapper (collection patch)", At("SceneRenderer", a.srSnapCall).c_str(), At("", a.srFrameCall).c_str());
         // Objects seen by both the views at the carrier and DCS's views are placed per origin (origin_split.h).
         const std::string split = OriginSplitInstall();
         if (!split.empty()) Log("PLATORIGIN object split NOT installed: %s", split.c_str());

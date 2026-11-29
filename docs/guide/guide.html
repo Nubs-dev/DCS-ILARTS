@@ -109,7 +109,7 @@ figcaption { font-size: 8.4pt; color: var(--mute); margin-top: 3pt; }
     <li><span>10</span>Problems</li>
     <li><span>11</span>Limitations and known issues</li>
   </ul>
-  <div class="meta">Version {{VERSION}}. For DCS World 2.9.31.29434 with the Supercarrier module.<br>
+  <div class="meta">Version {{VERSION}}. For DCS World 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module.<br>
   DCS ILARTS is an independent community mod. Eagle Dynamics does not make, support or endorse it.
   DCS World and Supercarrier are trademarks of Eagle Dynamics SA.<br>
   Mod compatibility: DCS ILARTS was not tested with other mods.<br>
@@ -135,7 +135,7 @@ from all locations in the mission. You do not need to go to the LSO platform.</p
 </table>
 <h3>Requirements</h3>
 <ul>
-<li>DCS World 2.9.31.29434 with the Supercarrier module.</li>
+<li>DCS World 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module.</li>
 <li>Windows 10 or Windows 11, 64-bit. The virtual cameras operate on Windows 11 only. (A virtual camera is a video source that OBS, Discord, Teams and Zoom can use as a webcam.)</li>
 <li>The Microsoft Edge WebView2 Runtime. The ILARTS window is built on it. Windows 11 and an up-to-date Windows 10 have it. Without it, ILARTS does not open. It shows a message and offers the download page, <code>developer.microsoft.com/microsoft-edge/webview2</code>. Install the "Evergreen Bootstrapper".</li>
 </ul>
@@ -147,7 +147,9 @@ from all locations in the mission. You do not need to go to the LSO platform.</p
 <tr><td>Multiplayer, you are the host</td><td>The hook permissions in <code>autoexec.cfg</code> are necessary. REPAIR adds them.</td></tr>
 <tr><td>Multiplayer, you are a client</td><td>The server must let clients export objects. DCS sends LSO grades, crash events and ejection events to the host only. Thus, the file names have no grade, and the black box does not save automatically after a crash or an ejection. All other functions operate.</td></tr>
 </table>
-<div class="note"><b>NOTE</b>ILARTS does a check of the DCS version at each mission start. If the version is not compatible,
+<div class="note"><b>NOTE</b>ILARTS does a check of the DCS version at each mission start. ILARTS operates with each DCS version
+in the list above. Thus, you can install a newer ILARTS version before you update DCS. On a DCS version that is not in the list,
+ILARTS operates only if the parts of DCS that it uses did not change. If the version is not compatible,
 ILARTS stops and shows "DCS version not compatible". DCS continues to operate correctly.</div>
 <div class="note"><b>NOTE</b>Each camera that shows on a monitor makes DCS draw the scene one more time.
 This decreases the DCS frame rate. A camera stops when no monitor shows it.</div>
@@ -538,7 +540,7 @@ Composite puts up to four pictures in one picture (refer to "Set up an RTMP stre
 <li>On the rack, push the STREAM switch, or push the key of the stream under the display.</li>
 </ol>
 <p>To remove a stream, select its key in the STREAMS panel, click <span class="key">CLEAR</span>, click <span class="key">CLEAR</span> again to confirm, then click <span class="key">SAVE</span>.</p>
-<p>To start the streams automatically, set SETTINGS &gt; Stream &gt; Start automatically to on.
+<p>To start the streams automatically, set SETTINGS &gt; Stream &gt; Start streams automatically to on.
 The streams then start when DCS is connected and a source shows a picture.
 If you stop the streams, they stay off until DCS starts again.</p>
 <div class="note"><b>NOTE</b>To do a test on Twitch without a live broadcast, add <code>?bandwidthtest=true</code> after the stream key.
@@ -626,7 +628,7 @@ or operate incorrectly. These settings are off when you install ILARTS. Use them
 <tr><td rowspan="3">Black box</td><td>Keeps</td><td>5 min</td><td>1–30 min</td><td>Time that the black box keeps.</td></tr>
 <tr><td>Before a mishap</td><td>60 s</td><td>5–1800 s</td><td>Time saved before a mishap.</td></tr>
 <tr><td>After a mishap</td><td>15 s</td><td>0–120 s</td><td>Time saved after a mishap.</td></tr>
-<tr><td rowspan="9">Streams</td><td>Start automatically</td><td>Off</td><td></td><td>Starts the streams when DCS is connected and a source shows a picture.</td></tr>
+<tr><td rowspan="9">Streams</td><td>Start streams automatically</td><td>Off</td><td></td><td>Starts the streams when DCS is connected and a source shows a picture.</td></tr>
 <tr><td>Bit rate ↻</td><td>2500 kbit/s</td><td>300–20000</td><td>Bit rate of each stream and of the black box.</td></tr>
 <tr><td>Composite bit rate</td><td>6000 kbit/s</td><td>1000–30000</td><td>Bit rate of a composite stream (1920 × 1080).</td></tr>
 <tr><td>Silent audio track</td><td>On</td><td></td><td>Adds a silent audio track. Some services refuse video without audio.</td></tr>
@@ -724,7 +726,7 @@ or operate incorrectly. These settings are off when you install ILARTS. Use them
 <tr><td>The window does not open when DCS starts.</td><td>This is correct. ILARTS starts only when a mission operates.</td><td>Load a mission.</td></tr>
 <tr><td>The window does not open when the mission is loaded.</td><td>The hook or its permissions are missing.</td><td>Close DCS. Do a REPAIR (section 2).</td></tr>
 <tr><td>At start, ILARTS shows "DCS ILARTS is not set up yet".</td><td>The hook permissions were not added after a zip installation.</td><td>Click YES. Then restart DCS.</td></tr>
-<tr><td>The window shows "DCS version not compatible".</td><td>DCS changed in an update.</td><td>Install a newer ILARTS version. Alternatively, go back to the compatible DCS version.</td></tr>
+<tr><td>The window shows "DCS version not compatible".</td><td>DCS changed in an update.</td><td>Install a newer ILARTS version. Alternatively, go back to a compatible DCS version.</td></tr>
 <tr><td>The window shows NO SIGNAL.</td><td>No mission with a carrier operates.</td><td>Load a mission with a Supercarrier.</td></tr>
 <tr><td>As a multiplayer client, the PLAT shows no aircraft.</td><td>The server does not let clients export objects.</td><td>Ask the server administrator to let clients export objects.</td></tr>
 <tr><td>The DCS frame rate decreases.</td><td>Each camera on a monitor draws the scene again.</td><td>Show fewer cameras. Use layout 1. To see the cost of each function, do a benchmark (section 9).</td></tr>

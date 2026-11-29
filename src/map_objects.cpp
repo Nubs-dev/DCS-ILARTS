@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -15,18 +16,15 @@
 namespace lsodiag {
 namespace {
 
-constexpr uintptr_t kSiteRva = 0x199D2F;       // cmp qword [+0x2E1968],0 (8 bytes) ; je +0x199D77
-constexpr uintptr_t kAfterSiteRva = 0x199D37;  // the je
-constexpr uintptr_t kAfterCallRva = 0x199D6D;  // instruction after DCS's own call of +0x19F8C0
-constexpr uintptr_t kSearchFnRva = 0x19F8C0;
-constexpr uintptr_t kGatePtrRva = 0x2E1968;
-constexpr uintptr_t kFlagRva = 0x2EA07C;       // cmp dword [..],-1 ; setg r9b
-constexpr uintptr_t kTimeRva = 0x2E1778;       // double, 5th argument
-constexpr uintptr_t kMainCamRva = 0x2E1790;    // 0x80 bytes: the frame's stored main camera matrix
-// From the null test to DCS's own call (unchanged code, checked byte for byte before patching).
+// Visualizer.dll (dcs_build.h): visMapSite = cmp qword [visGatePtr],0 (8 bytes) ; je (skip) ; ... DCS's own call of
+// visSearchFn (cmp dword [visSearchFlag],-1 ; setg r9b: argument; [visFrameTime]: the 5th argument; visMapCam: the
+// map camera, which the stub replaces with visMainCam, the frame's stored main camera matrix, 0x80 bytes);
+// visMapAfterCall = the instruction after that call.
+// From the null test to DCS's own call, checked byte for byte before patching except the displacements, whose
+// targets are checked instead (kExpectRel).
 constexpr unsigned char kExpect[] = {
     0x48, 0x83, 0x3D, 0x31, 0x7C, 0x14, 0x00, 0x00,              // cmp qword [rip+..],0
-    0x74, 0x3E,                                                  // je +0x199D77
+    0x74, 0x3E,                                                  // je (past the call)
     0x83, 0x3D, 0x3C, 0x03, 0x15, 0x00, 0xFF,                    // cmp dword [rip+..],-1
     0x41, 0x0F, 0x9F, 0xC1,                                      // setg r9b
     0xF3, 0x44, 0x0F, 0x11, 0x5C, 0x24, 0x28,                    // movss [rsp+28h],xmm11
@@ -35,10 +33,16 @@ constexpr unsigned char kExpect[] = {
     0x4C, 0x8D, 0x44, 0x24, 0x60,                                // lea r8,[rsp+60h]
     0x48, 0x8D, 0x15, 0xEB, 0xE9, 0x13, 0x00,                    // lea rdx,[rip+..]
     0x48, 0x8B, 0xCF,                                            // mov rcx,rdi
-    0xE8, 0x53, 0x5B, 0x00, 0x00};                               // call +0x19F8C0
+    0xE8, 0x53, 0x5B, 0x00, 0x00};                               // call visSearchFn
+// Each displacement in kExpect: where it is, where its instruction ends.
+struct Rel {
+    size_t at, end;
+};
+constexpr Rel kExpectRel[] = {{3, 8}, {12, 17}, {32, 36}, {50, 54}, {58, 62}};  // gate, flag, time, camera, search
 constexpr size_t kPatchBytes = 8;
 
 unsigned char* g_site = nullptr;
+unsigned char g_orig[kPatchBytes] = {};   // the site's bytes before the patch
 unsigned char* g_stub = nullptr;
 bool g_installed = false;
 volatile unsigned char g_enabled = 0;
@@ -76,10 +80,20 @@ std::string MapObjectsInstall() {
     if (!vis) return "Visualizer.dll not loaded";
     if (!CompatOk()) return CompatWhy();
     unsigned char* base = reinterpret_cast<unsigned char*>(vis);
+    const DcsAddrs& a = Addr();
     unsigned char cur[sizeof(kExpect)];
-    if (!SafeRead(base + kSiteRva, cur, sizeof(cur)) || memcmp(cur, kExpect, sizeof(cur)) != 0)
-        return "Visualizer+0x199D2F is not the expected code";
-    g_site = base + kSiteRva;
+    bool same = SafeRead(base + a.visMapSite, cur, sizeof(cur)) &&
+                CodeMatches(base + a.visMapSite, kExpect, sizeof(kExpect), {kExpectRel[0].at, kExpectRel[1].at, kExpectRel[2].at,
+                                                                             kExpectRel[3].at, kExpectRel[4].at});
+    const uintptr_t targets[] = {a.visGatePtr, a.visSearchFlag, a.visFrameTime, a.visMapCam, a.visSearchFn};
+    for (size_t i = 0; same && i < _countof(kExpectRel); ++i) {
+        int32_t d = 0;
+        memcpy(&d, cur + kExpectRel[i].at, 4);
+        same = a.visMapSite + kExpectRel[i].end + d == targets[i];
+    }
+    if (!same || a.visMapSite + sizeof(kExpect) != a.visMapAfterCall) return At("Visualizer", a.visMapSite) + " is not the expected code";
+    g_site = base + a.visMapSite;
+    memcpy(g_orig, cur, kPatchBytes);
     if (!g_stub) {
         unsigned char* mem = AllocNear(g_site, 256);
         if (!mem) return "no memory near Visualizer.dll";
@@ -97,12 +111,12 @@ std::string MapObjectsInstall() {
         // Layout (all short jumps within range):
         //   gate test -> back (DCS's own flow) | cont
         //   back / nocam / skip blocks, then cont: the enabled and view-object tests and the call.
-        movRax(abs(kGatePtrRva));
+        movRax(abs(Addr().visGatePtr));
         put({0x48, 0x83, 0x38, 0x00});                    // cmp qword [rax],0
         put({0x74, 0x00});                                // je cont
         const size_t jeCont = n;
         const size_t back = n;                            // flags decide the je at the return address
-        movRax(abs(kAfterSiteRva));                       // (mov and jmp do not change the flags)
+        movRax(abs((Addr().visMapSite + 8)));                       // (mov and jmp do not change the flags)
         put({0xFF, 0xE0});                                // jmp rax
         const size_t noCam = n;
         movRax(reinterpret_cast<uint64_t>(&g_noCamera));
@@ -122,22 +136,22 @@ std::string MapObjectsInstall() {
         const size_t jeNoCam = n;
         movRax(reinterpret_cast<uint64_t>(&g_calls));
         put({0x48, 0xFF, 0x00});                          // inc qword [rax]
-        movRax(abs(kFlagRva));
+        movRax(abs(Addr().visSearchFlag));
         put({0x83, 0x38, 0xFF});                          // cmp dword [rax],-1
         put({0x41, 0x0F, 0x9F, 0xC1});                    // setg r9b
         put({0xF3, 0x44, 0x0F, 0x11, 0x5C, 0x24, 0x28});  // movss [rsp+28h],xmm11
-        movRax(abs(kTimeRva));
+        movRax(abs(Addr().visFrameTime));
         put({0xF2, 0x0F, 0x10, 0x00});                    // movsd xmm0,[rax]
         put({0xF2, 0x0F, 0x11, 0x44, 0x24, 0x20});        // movsd [rsp+20h],xmm0
         put({0x4C, 0x8D, 0x44, 0x24, 0x60});              // lea r8,[rsp+60h]
         put({0x48, 0xBA});                                // mov rdx,imm64 (stored main camera)
-        const uint64_t cam = abs(kMainCamRva);
+        const uint64_t cam = abs(Addr().visMainCam);
         memcpy(code + n, &cam, 8);
         n += 8;
         put({0x48, 0x8B, 0xCF});                          // mov rcx,rdi
-        movRax(abs(kSearchFnRva));
+        movRax(abs(Addr().visSearchFn));
         put({0xFF, 0xD0});                                // call rax
-        movRax(abs(kAfterCallRva));
+        movRax(abs(Addr().visMapAfterCall));
         put({0xFF, 0xE0});                                // jmp rax
         auto rel8 = [&](size_t from, size_t to) {
             code[from - 1] = static_cast<unsigned char>(static_cast<int>(to) - static_cast<int>(from));
@@ -158,7 +172,7 @@ std::string MapObjectsInstall() {
     unsigned char nb[kPatchBytes] = {0xE9, 0, 0, 0, 0, 0x0F, 0x1F, 0x00};  // jmp stub ; nop (3 bytes)
     const int32_t r32 = static_cast<int32_t>(rel);
     memcpy(nb + 1, &r32, 4);
-    if (!WriteSite(nb)) return "could not patch Visualizer+0x199D2F";
+    if (!WriteSite(nb)) return "could not patch " + At("Visualizer", a.visMapSite);
     g_installed = true;
     return "";
 }
@@ -166,7 +180,7 @@ std::string MapObjectsInstall() {
 void MapObjectsRemove() {
     g_enabled = 0;
     if (!g_installed) return;
-    if (WriteSite(kExpect)) g_installed = false;
+    if (WriteSite(g_orig)) g_installed = false;
 }
 
 void MapObjectsEnable(bool on) { g_enabled = on ? 1 : 0; }

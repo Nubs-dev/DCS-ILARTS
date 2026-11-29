@@ -6,7 +6,7 @@ in the mission - you never have to go to the LSO platform. Records every approac
 named after the pilot, the recovery case and the LSO's grade; has an instant replay, a black box that
 keeps the minutes before a mishap, and can stream the picture to an RTMP server.
 
-Needs: DCS World 2.9.31.29434 with the Supercarrier module, Windows 10 or 11, and the Microsoft Edge
+Needs: DCS World 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module, Windows 10 or 11, and the Microsoft Edge
 WebView2 Runtime, which Windows 11 (and an up-to-date Windows 10) already has. ILARTS's window is built on
 it. Without it, ILARTS does not open: it says the runtime is missing and offers Microsoft's download page,
 https://developer.microsoft.com/microsoft-edge/webview2/ (install the "Evergreen Bootstrapper").
@@ -212,7 +212,7 @@ STREAM
   A lamp is red while that stream is live and blinks while it connects or retries. The display beside
   the switch shows the state (LIVE 2/2 ...) and the bit rate, or the stream that is not live and why
   (2 NO SERVER, CLOSED = the server hung up, e.g. Twitch with a wrong key); point at it for the full
-  messages. Start automatically (SETTINGS, Stream) starts the streams once DCS is connected and a
+  messages. Start streams automatically (SETTINGS, Stream) starts the streams once DCS is connected and a
   source has a picture; streams turned off by hand stay off until DCS starts again. Every stream other
   than Monitor A is one more encode on the graphics card and one more upload (2.5 Mbit/s, composite
   6 Mbit/s). Plain rtmp:// only, not rtmps://. The streams carry a silent audio track because some
@@ -294,9 +294,11 @@ Ctrl+Shift+F11 saves the black box, Ctrl+Shift+F8 takes a still.
 
 AFTER A DCS UPDATE
 ------------------
-The mod checks the running DCS every time a mission starts. If DCS changed something the mod relies
-on, the mod switches itself off and the window shows "DCS version not compatible". DCS itself keeps
-working normally. Roll DCS back to the version above, or wait for an update of the mod.
+The mod checks the running DCS every time a mission starts. It works on each DCS version listed above,
+so updating the mod does not require updating DCS. On a newer DCS version it runs if the parts of DCS it
+relies on did not change. If they did, the mod switches itself off and the window shows "DCS version not
+compatible". DCS itself keeps working normally. Roll DCS back to a version above, or wait for an update
+of the mod.
 If ILARTS stops working after an update (or after any change), run REPAIR: SETTINGS > Installation >
 REPAIR, Start menu > "DCS ILARTS - Repair", or the installer again. It puts back the hook and the
 autoexec.cfg permissions, removes an old hook of the previous name, reinstalls the camera component if

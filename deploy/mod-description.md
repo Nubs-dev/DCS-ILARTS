@@ -16,7 +16,7 @@ screens and the deck cameras in their own window, from anywhere in the mission.
 
 ## Requirements
 
-DCS World 2.9.31.29434 with Supercarrier. Windows 10 or 11, 64-bit.
+DCS World 2.9.32.30490 or 2.9.31.29434 with Supercarrier. Windows 10 or 11, 64-bit.
 
 ## ⚠ After you install: do not skip
 

@@ -22,6 +22,7 @@
 #include "capture.h"
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 #include "frame_pace.h"
 #include "mfd.h"
@@ -654,7 +655,8 @@ void PublishCompatLocked() {
     auto& c = g.header->compat;
     c.state = static_cast<uint32_t>(r.state);
     strncpy_s(c.dcsVersion, r.dcsVersion.c_str(), _TRUNCATE);
-    strncpy_s(c.verifiedVersion, kVerifiedBuild, _TRUNCATE);
+    // the build whose addresses are used; not compatible: the newest supported build (the one to roll back to)
+    strncpy_s(c.verifiedVersion, r.build.empty() ? NewestBuild()->version : r.build.c_str(), _TRUNCATE);
     strncpy_s(c.detail, r.state == CompatState::Incompatible ? r.detail.c_str() : "", _TRUNCATE);
 }
 

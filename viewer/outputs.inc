@@ -318,7 +318,23 @@ void RestartFrameServer() {
     CloseServiceHandle(scm);
 }
 
+// Copies of the component moved aside while the camera service held them (ILARTSCam.dll.<n>.old): deleted where the
+// service has let go of them. reboot: what is still held goes at the next restart (uninstall: the folder must go).
+void DeleteOldComponents(const std::wstring& dir, bool reboot) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\ILARTSCam.dll.*.old").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring p = dir + L"\\" + fd.cFileName;
+        if (!DeleteFileW(p.c_str()) && reboot) MoveFileExW(p.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 // Returns the process exit code: 0 done, else a Win32 error / HRESULT.
+// An update never needs Windows restarted: a component the camera service holds is moved aside, the service is
+// restarted onto the new one and the old copy deleted (or, still held, by the next install). Nothing is queued for
+// the next restart, which Setup would otherwise ask for (it checks for queued renames after its [Run] steps).
 int CameraComponentInstall(bool install) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     typedef HRESULT(STDAPICALLTYPE * RegFn)();
@@ -328,7 +344,11 @@ int CameraComponentInstall(bool install) {
             if (auto f = reinterpret_cast<RegFn>(GetProcAddress(m, "DllUnregisterServer"))) f();
             FreeLibrary(m);
         }
-        if (!DeleteFileW(dst.c_str())) MoveFileExW(dst.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);  // in use by the camera service
+        if (!DeleteFileW(dst.c_str())) {  // in use by the camera service: let it go, else at the next restart
+            RestartFrameServer();
+            if (!DeleteFileW(dst.c_str())) MoveFileExW(dst.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+        DeleteOldComponents(dir, true);
         RemoveDirectoryW(dir.c_str());
         return 0;
     }
@@ -338,12 +358,13 @@ int CameraComponentInstall(bool install) {
     src = src.substr(0, src.find_last_of(L"\\/") + 1) + L"ILARTSCam.dll";
     if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
     CreateDirectoryW(dir.c_str(), nullptr);
-    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {  // the old one in use: move it aside (gone at the next restart)
+    DeleteOldComponents(dir, false);  // left by an earlier update
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {  // the old one in use: move it aside
         const std::wstring old = dst + L"." + std::to_wstring(GetTickCount64()) + L".old";
         if (!MoveFileExW(dst.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) return static_cast<int>(GetLastError());
-        MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) return static_cast<int>(GetLastError());
         RestartFrameServer();  // it keeps running the old one until then
+        for (int i = 0; i < 20 && !DeleteFileW(old.c_str()); ++i) Sleep(100);  // still held: the next install deletes it
     }
     {  // a folder for the component's log that the camera service may write to
         wchar_t pd[MAX_PATH];

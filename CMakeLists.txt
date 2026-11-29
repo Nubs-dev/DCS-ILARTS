@@ -42,7 +42,7 @@ configure_file(src/version.h.in ${CMAKE_BINARY_DIR}/generated/ilarts_version.h @
 include_directories(${CMAKE_BINARY_DIR}/generated)
 
 add_library(ILARTS SHARED src/common.cpp src/diagnostic.cpp src/engine.cpp src/capture.cpp src/share.cpp src/render_callback.cpp src/mfd.cpp src/lso_camera.cpp src/plat_ui.cpp src/clouds_probe.cpp src/plat_origin.cpp src/origin_split.cpp src/own_canopy.cpp src/night_sky.cpp src/rain.cpp src/map_objects.cpp
-    src/ship_trace.cpp src/memscan.cpp src/hullscan.cpp src/hull_refresh.cpp src/plat_cam.cpp src/compat.cpp
+    src/ship_trace.cpp src/memscan.cpp src/hullscan.cpp src/hull_refresh.cpp src/plat_cam.cpp src/compat.cpp src/dcs_build.cpp
     src/extra_cams.cpp src/bench.cpp src/frame_pace.cpp src/probe.cpp src/ILARTS.rc)
 target_compile_features(ILARTS PRIVATE cxx_std_17)
 target_compile_definitions(ILARTS PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -97,10 +97,11 @@ target_compile_definitions(share_selftest PRIVATE UNICODE _UNICODE WIN32_LEAN_AN
 target_link_libraries(share_selftest PRIVATE d3d11 dxgi)
 
 # Offline test of the night-sky (stars in ILARTS's views) wrappers and patches (no DCS code runs; never deployed).
-add_executable(night_sky_test tools/night_sky_test.cpp src/night_sky.cpp)
+add_executable(night_sky_test tools/night_sky_test.cpp src/night_sky.cpp src/dcs_build.cpp)
 target_compile_features(night_sky_test PRIVATE cxx_std_17)
 target_compile_definitions(night_sky_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX NIGHT_SKY_TEST)
 target_compile_options(night_sky_test PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(night_sky_test PRIVATE version)
 
 # Offline test of the frame pacing report (FRAMEPACE lines; never deployed).
 add_executable(frame_pace_test tools/frame_pace_test.cpp src/frame_pace.cpp)
@@ -109,16 +110,18 @@ target_compile_definitions(frame_pace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_A
 target_compile_options(frame_pace_test PRIVATE /W4 /permissive- /EHsc)
 
 # Offline test of the rain / snow wrapper (cameraVel per ILARTS view) and its patch (no DCS code runs; never deployed).
-add_executable(rain_test tools/rain_test.cpp src/rain.cpp src/night_sky.cpp)
+add_executable(rain_test tools/rain_test.cpp src/rain.cpp src/night_sky.cpp src/dcs_build.cpp)
 target_compile_features(rain_test PRIVATE cxx_std_17)
 target_compile_definitions(rain_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX RAIN_TEST)
 target_compile_options(rain_test PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(rain_test PRIVATE version)
 
 # Offline test of the own-canopy wrappers and patches (no DCS code runs; never deployed).
-add_executable(own_canopy_test tools/own_canopy_test.cpp src/own_canopy.cpp)
+add_executable(own_canopy_test tools/own_canopy_test.cpp src/own_canopy.cpp src/dcs_build.cpp)
 target_compile_features(own_canopy_test PRIVATE cxx_std_17)
 target_compile_definitions(own_canopy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OWN_CANOPY_TEST)
 target_compile_options(own_canopy_test PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(own_canopy_test PRIVATE version)
 
 # Offline test of the PLAT UI state search (src/plat_ui.cpp) with real Lua states from DCS's lua.dll (never deployed).
 add_executable(plat_ui_test tools/plat_ui_test.cpp src/plat_ui.cpp)
@@ -127,10 +130,19 @@ target_compile_definitions(plat_ui_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_
 target_compile_options(plat_ui_test PRIVATE /W4 /permissive- /EHsc)
 
 # Offline test of the per-object origin split (no DCS code runs; never deployed).
-add_executable(origin_split_test tools/origin_split_test.cpp src/origin_split.cpp)
+add_executable(origin_split_test tools/origin_split_test.cpp src/origin_split.cpp src/dcs_build.cpp)
 target_compile_features(origin_split_test PRIVATE cxx_std_17)
 target_compile_definitions(origin_split_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX ORIGIN_SPLIT_TEST)
 target_compile_options(origin_split_test PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(origin_split_test PRIVATE version)
+
+# Offline test of the DCS compatibility check and the per-build address table: maps the installed DCS's modules and
+# compares them with every supported build's fingerprints (never deployed).
+add_executable(compat_test tools/compat_test.cpp src/compat.cpp src/dcs_build.cpp src/map_objects.cpp src/hull_refresh.cpp)
+target_compile_features(compat_test PRIVATE cxx_std_17)
+target_compile_definitions(compat_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX COMPAT_TEST)
+target_compile_options(compat_test PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(compat_test PRIVATE version)
 
 # Offline test host (never deployed to DCS).
 add_executable(lsodiag_host host/lsodiag_host.cpp)

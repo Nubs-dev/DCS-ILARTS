@@ -20,6 +20,7 @@
 //   rain_test.exe ["C:\Program Files\Eagle Dynamics\DCS World"]
 #include "../src/night_sky.h"
 #include "../src/rain.h"
+#include "../src/dcs_build.h"
 
 #include <windows.h>
 
@@ -1050,24 +1051,32 @@ void TestRealDlls(const std::wstring& dcs) {
     }
     auto vb = reinterpret_cast<unsigned char*>(vis);
     auto eb = reinterpret_cast<unsigned char*>(eff);
+    // The addresses of the installed build (the compatibility check picks it in DCS). Effects2, GraphicsCore,
+    // GraphicsVista and enlight have kept their addresses in every build so far: numbers below are theirs.
+    const DcsBuild* build = FindBuild(ModuleVersion(vis));
+    printf("  %s\n", ModuleVersion(vis).c_str());
+    CHECK(build != nullptr);
+    if (!build) return;
+    SelectBuild(build);
+    const DcsAddrs& A = build->a;
     const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(vb + reinterpret_cast<const IMAGE_DOS_HEADER*>(vb)->e_lfanew);
     const size_t visSize = nt->OptionalHeader.SizeOfImage;
     // Who uses the renderable's vtable (+0x23BBD0): the two `lea rdx` in the provider's collectRenderables only.
     {
         const unsigned char lea[] = {0x48, 0x8D, 0x15};
         std::vector<uintptr_t> at;
-        const int n = CountRip(vb, visSize, lea, sizeof(lea), 0x23BBD0, &at);
+        const int n = CountRip(vb, visSize, lea, sizeof(lea), A.visRainVtbl, &at);
         printf("  renderable vtable referenced %d times:", n);
         for (uintptr_t a : at) printf(" +0x%llX", static_cast<unsigned long long>(a));
         printf("\n");
-        CHECK(n == 2 && at.size() == 2 && at[0] == 0xC9B11 && at[1] == 0xC9B7F);
+        CHECK(n == 2 && at.size() == 2 && at[0] == (A.visProvCollect + 0x211) && at[1] == (A.visProvCollect + 0x27F));
         // and its slot 1 is the only pointer to the per-view call in the image
         int ptrs = 0;
-        const uint64_t want = reinterpret_cast<uint64_t>(vb + 0xC9C60);
+        const uint64_t want = reinterpret_cast<uint64_t>(vb + A.visRainDraw);
         for (size_t o = 0; o + 8 <= visSize; o += 8) ptrs += memcmp(vb + o, &want, 8) == 0 ? 1 : 0;
         CHECK(ptrs == 1);
         // the provider's vtable (+0x23BB88): slot 1 is the only pointer to collectRenderables (+0xC9900)
-        const uint64_t coll = reinterpret_cast<uint64_t>(vb + 0xC9900);
+        const uint64_t coll = reinterpret_cast<uint64_t>(vb + A.visProvCollect);
         int collPtrs = 0;
         size_t collAt = 0;
         for (size_t o = 0; o + 8 <= visSize; o += 8)
@@ -1076,17 +1085,17 @@ void TestRealDlls(const std::wstring& dcs) {
                 collAt = o;
             }
         printf("  collectRenderables pointed to %d time(s), at +0x%llX\n", collPtrs, static_cast<unsigned long long>(collAt));
-        CHECK(collPtrs == 1 && collAt == 0x23BB90);
+        CHECK(collPtrs == 1 && collAt == (A.visProvVtbl + 8));
     }
     // Every call through the Rain::draw import (+0x22E0B8) is in the wrapped per-view call.
     {
         const unsigned char call[] = {0xFF, 0x15};
         std::vector<uintptr_t> at;
-        const int n = CountRip(vb, visSize, call, sizeof(call), 0x22E0B8, &at);
+        const int n = CountRip(vb, visSize, call, sizeof(call), A.visRainDrawIat, &at);
         const unsigned char mov[] = {0x48, 0x8B, 0x05};
-        const int loads = CountRip(vb, visSize, mov, sizeof(mov), 0x22E0B8, nullptr);
-        printf("  Rain::draw import called %d time(s)%s\n", n, n == 1 && at[0] == 0xC9D39 ? " (+0xC9D39, the wrapped call)" : "");
-        CHECK(n == 1 && at.size() == 1 && at[0] == 0xC9D39 && loads == 0);
+        const int loads = CountRip(vb, visSize, mov, sizeof(mov), A.visRainDrawIat, nullptr);
+        printf("  Rain::draw import called %d time(s)%s\n", n, n == 1 && at[0] == (A.visRainDraw + 0xD9) ? " (+0xC9D39, the wrapped call)" : "");
+        CHECK(n == 1 && at.size() == 1 && at[0] == (A.visRainDraw + 0xD9) && loads == 0);
     }
     // Every write to cameraVel (+0x150 .. +0x15B, rbx-based disp32) in Rain::update (+0x75A0 .. +0x7CAB) and the
     // private draw (+0x50E0 .. +0x52D5) is one of the two stores behind the update mark (+0x79E5, +0x79F1); the
@@ -1115,43 +1124,43 @@ void TestRealDlls(const std::wstring& dcs) {
     void* exp = reinterpret_cast<void*>(GetProcAddress(eff, "?draw@Rain@Effects@@QEAAXMMMAEBVVec3d@osg@@AEBVVec3f@4@AEBVMatrixf@4@2_N@Z"));
     CHECK(exp == eb + 0x52E0);
     DWORD old = 0;
-    VirtualProtect(vb + 0x22E0B8, 8, PAGE_READWRITE, &old);
+    VirtualProtect(vb + A.visRainDrawIat, 8, PAGE_READWRITE, &old);
     void* saved = nullptr;
-    memcpy(&saved, vb + 0x22E0B8, 8);
-    memcpy(vb + 0x22E0B8, &exp, 8);
+    memcpy(&saved, vb + A.visRainDrawIat, 8);
+    memcpy(vb + A.visRainDrawIat, &exp, 8);
     unsigned char slotBefore[8], provBefore[8];
-    memcpy(slotBefore, vb + 0x23BBD8, 8);
-    memcpy(provBefore, vb + 0x23BB90, 8);
+    memcpy(slotBefore, vb + (A.visRainVtbl + 8), 8);
+    memcpy(provBefore, vb + (A.visProvVtbl + 8), 8);
     for (int mission = 0; mission < 2; ++mission) {
         why = RainInstall();
         printf("  install: %s\n", why.empty() ? "ok" : why.c_str());
         CHECK(why.empty());
         if (!why.empty()) break;
         void* slot = nullptr;
-        memcpy(&slot, vb + 0x23BBD8, 8);
+        memcpy(&slot, vb + (A.visRainVtbl + 8), 8);
         CHECK(slot == RainTestWrap());
         void* prov = nullptr;
-        memcpy(&prov, vb + 0x23BB90, 8);
+        memcpy(&prov, vb + (A.visProvVtbl + 8), 8);
         CHECK(prov == RainTestCollectWrap() && RainTestBorrowInstalled());
         CHECK(Logged("RAIN while you are in snow: the precipitation provider's collectRenderables"));
         CHECK(RainInstall().empty());   // a second install is a no-op
         RainRemove();
-        CHECK(memcmp(vb + 0x23BBD8, slotBefore, 8) == 0 && memcmp(vb + 0x23BB90, provBefore, 8) == 0);
+        CHECK(memcmp(vb + (A.visRainVtbl + 8), slotBefore, 8) == 0 && memcmp(vb + (A.visProvVtbl + 8), provBefore, 8) == 0);
         CHECK(!RainTestBorrowInstalled());
     }
     // changed collectRenderables (the rain object's offset): the rest installs, this part is left out
     {
         DWORD o3 = 0;
-        VirtualProtect(vb + 0xC9AA8, 1, PAGE_EXECUTE_READWRITE, &o3);
-        const unsigned char b = vb[0xC9AA8];
-        vb[0xC9AA8] = 0x18;
+        VirtualProtect(vb + (A.visProvRainCall + 3), 1, PAGE_EXECUTE_READWRITE, &o3);
+        const unsigned char b = vb[(A.visProvRainCall + 3)];
+        vb[(A.visProvRainCall + 3)] = 0x18;
         why = RainInstall();
         printf("  install on changed collectRenderables: %s, borrow %s\n", why.empty() ? "ok" : why.c_str(),
                RainTestBorrowInstalled() ? "installed" : "not installed");
-        CHECK(why.empty() && !RainTestBorrowInstalled() && memcmp(vb + 0x23BB90, provBefore, 8) == 0);
+        CHECK(why.empty() && !RainTestBorrowInstalled() && memcmp(vb + (A.visProvVtbl + 8), provBefore, 8) == 0);
         CHECK(Logged("RAIN while you are in snow: NOT installed (collectRenderables is not the expected code)"));
         RainRemove();
-        vb[0xC9AA8] = b;
+        vb[(A.visProvRainCall + 3)] = b;
     }
     // refused on changed code (the update mark test), and when the slot holds something else
     {
@@ -1160,25 +1169,25 @@ void TestRealDlls(const std::wstring& dcs) {
         eb[0x75F4] = 0x90;
         why = RainInstall();
         printf("  install on changed Effects2 code: %s\n", why.c_str());
-        CHECK(!why.empty() && memcmp(vb + 0x23BBD8, slotBefore, 8) == 0);
+        CHECK(!why.empty() && memcmp(vb + (A.visRainVtbl + 8), slotBefore, 8) == 0);
         eb[0x75F4] = b;
         DWORD o2 = 0;
-        VirtualProtect(vb + 0x23BBD8, 8, PAGE_READWRITE, &o2);
+        VirtualProtect(vb + (A.visRainVtbl + 8), 8, PAGE_READWRITE, &o2);
         const uint64_t other = reinterpret_cast<uint64_t>(vb + 0x1000);
-        memcpy(vb + 0x23BBD8, &other, 8);
+        memcpy(vb + (A.visRainVtbl + 8), &other, 8);
         why = RainInstall();
         printf("  install with another slot value: %s\n", why.c_str());
         CHECK(!why.empty());
-        memcpy(vb + 0x23BBD8, slotBefore, 8);
-        VirtualProtect(vb + 0xC9C80, 1, PAGE_EXECUTE_READWRITE, &o2);
-        const unsigned char c = vb[0xC9C80];
-        vb[0xC9C80] = 0x90;
+        memcpy(vb + (A.visRainVtbl + 8), slotBefore, 8);
+        VirtualProtect(vb + (A.visRainDraw + 0x20), 1, PAGE_EXECUTE_READWRITE, &o2);
+        const unsigned char c = vb[(A.visRainDraw + 0x20)];
+        vb[(A.visRainDraw + 0x20)] = 0x90;
         why = RainInstall();
         printf("  install on changed Visualizer code: %s\n", why.c_str());
-        CHECK(!why.empty() && memcmp(vb + 0x23BBD8, slotBefore, 8) == 0);
-        vb[0xC9C80] = c;
+        CHECK(!why.empty() && memcmp(vb + (A.visRainVtbl + 8), slotBefore, 8) == 0);
+        vb[(A.visRainDraw + 0x20)] = c;
     }
-    memcpy(vb + 0x22E0B8, &saved, 8);
+    memcpy(vb + A.visRainDrawIat, &saved, 8);
     FreeLibrary(vis);
     FreeLibrary(eff);
 }
@@ -1294,6 +1303,14 @@ void TestRealFar(const std::wstring& dcs) {
     auto eb2 = reinterpret_cast<unsigned char*>(mod[1]);
     auto gb = reinterpret_cast<unsigned char*>(mod[2]);
     auto eb = reinterpret_cast<unsigned char*>(mod[4]);
+    // The addresses of the installed build (the compatibility check picks it in DCS). Effects2, GraphicsCore,
+    // GraphicsVista and enlight have kept their addresses in every build so far: numbers below are theirs.
+    const DcsBuild* build = FindBuild(ModuleVersion(mod[0]));
+    printf("  %s\n", ModuleVersion(mod[0]).c_str());
+    CHECK(build != nullptr);
+    if (!build) return;
+    SelectBuild(build);
+    const DcsAddrs& A = build->a;
     // the calls through those imports: GraphicsVista two (the viewport bind, Context::setCamera), enlight one (a
     // context restore), SceneRenderer's setter one (the pass binder); no other reads of the slots
     {
@@ -1376,7 +1393,7 @@ void TestRealFar(const std::wstring& dcs) {
         for (uintptr_t a : at) CHECK(a >= 0x28490 && a < 0x28B02);
     }
     // install: the far part needs the imports to lead to GraphicsCore's updateBuffers and enlight's facade set up
-    void** rainImp = reinterpret_cast<void**>(vb + 0x22E0B8);
+    void** rainImp = reinterpret_cast<void**>(vb + A.visRainDrawIat);
     void* rainDraw = reinterpret_cast<void*>(
         GetProcAddress(mod[1], "?draw@Rain@Effects@@QEAAXMMMAEBVVec3d@osg@@AEBVVec3f@4@AEBVMatrixf@4@2_N@Z"));
     void* savedRainImp = *rainImp;

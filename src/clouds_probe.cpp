@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 
 #include <windows.h>
@@ -130,10 +131,9 @@ double g_dirErrOld = 0, g_dirErrNew = 0;   // worst ray-direction error seen thi
 // changed what cloudspreprocess / cloudsupsampling use to turn scene depth into distance (cPerView
 // gViewProjInv): every object read as hundreds of km away and the clouds drew in front of everything.
 // So the context stays true, and only enlight's own reader gets the fixed matrix: in its pass function
-// `lea r12,[rsi+1C4h]` at enlight+0x21644 (rsi = context; r12 feeds cbCloudsParams.invWVP via +0x28B10
+// `lea r12,[rsi+1C4h]` at enlight enRayPick (rsi = context; r12 feeds cbCloudsParams.invWVP via +0x28B10
 // and $Globals.viewProjInv) is replaced by a call to a stub that asks PickInvVP. The fixed matrices are
 // found by content (true matrix + camera - origin), since enlight may hold its own copy of the context.
-constexpr uintptr_t kPickRva = 0x21644;
 constexpr unsigned char kPickOrig[7] = {0x4C, 0x8D, 0xA6, 0xC4, 0x01, 0x00, 0x00};
 struct PickEntry {
     unsigned char key[64 + 12];
@@ -170,7 +170,7 @@ const unsigned char* g_enBase = nullptr;
 void SnapCloudCb(const unsigned char* ctx) {
     if (g_prevKind >= 0 && g_enBase) {
         const void* self = nullptr;
-        if (SafeReadPtr(g_enBase + 0xA08D8, &self) && self &&
+        if (SafeReadPtr(g_enBase + Addr().enImpl, &self) && self &&
             SafeRead(static_cast<const unsigned char*>(self) + 0x16C0, g_cbSnap[g_prevKind], kCbSize))
             g_cbHave[g_prevKind] = 1;
     }
@@ -250,11 +250,11 @@ bool PickSwapBlock(const long long* expect, const long long* put) {
 std::string PickInstall(HMODULE en) {
     if (g_pickOn) return "";
     if (!CompatOk()) return CompatWhy();
-    unsigned char* site = reinterpret_cast<unsigned char*>(en) + kPickRva;
+    unsigned char* site = reinterpret_cast<unsigned char*>(en) + Addr().enRayPick;
     g_enBase = reinterpret_cast<const unsigned char*>(en);
     unsigned char cur[7];
     if (!SafeRead(site, cur, sizeof(cur)) || memcmp(cur, kPickOrig, sizeof(cur)) != 0)
-        return "enlight+0x21644 is not the expected instruction";
+        return At("enlight", Addr().enRayPick) + " is not the expected instruction";
     static unsigned char* stub = nullptr;
     if (!stub) {
         unsigned char* mem = PickAllocNear(site, 128);
@@ -300,7 +300,7 @@ std::string PickInstall(HMODULE en) {
     nb[off + 5] = 0x66;
     nb[off + 6] = 0x90;
     memcpy(g_pickNewBlock, nb, 16);
-    if (!PickSwapBlock(g_pickOrigBlock, g_pickNewBlock)) return "could not patch enlight+0x21644";
+    if (!PickSwapBlock(g_pickOrigBlock, g_pickNewBlock)) return "could not patch " + At("enlight", Addr().enRayPick);
     g_pickOn = true;
     return "";
 }
@@ -669,7 +669,7 @@ std::string CloudsProbeInstall() {
     g_addSlot = add;
     Log("CLOUDS probe installed: SceneRenderer imports addRenderingPass / createRenderer -> recorders");
     std::string pick = PickInstall(en);
-    Log("CLOUDS ray matrix substitution at enlight+0x21644: %s",
+    Log("CLOUDS ray matrix substitution at %s: %s", At("enlight", Addr().enRayPick).c_str(),
         pick.empty() ? "installed" : ("NOT installed (" + pick + "); falling back to the context matrix").c_str());
     return "";
 }
@@ -731,7 +731,7 @@ std::string CloudsRebaseStats() {
     g_dirErrOld = g_dirErrNew = 0;
     ReleaseSRWLockExclusive(&g_lock);
     // Measurement for the "PLAT clouds differ when far away" question: enlight's cloud volume. The
-    // renderer object is taken from the global at enlight+0xA08D8 (assumed to be the one the pass
+    // renderer object is taken from the global at enlight enImpl (assumed to be the one the pass
     // function uses): volume centre Vec3d +0x20E0, cbuffer radius +0x177C, scale +0x1780, source +0x1B2C.
     std::string out = b;
     static int dumpTick = 0;
@@ -740,7 +740,7 @@ std::string CloudsRebaseStats() {
         const void* selfp = nullptr;
         double c[3];
         float f[3];
-        SafeReadPtr(reinterpret_cast<const unsigned char*>(en) + 0xA08D8, &selfp);
+        SafeReadPtr(reinterpret_cast<const unsigned char*>(en) + Addr().enImpl, &selfp);
         const unsigned char* self = static_cast<const unsigned char*>(selfp);
         if (self &&
             SafeRead(self + 0x20E0, c, sizeof(c)) && SafeRead(self + 0x177C, f, 8) &&
@@ -752,11 +752,11 @@ std::string CloudsRebaseStats() {
             out += v;
         }
         // Second-volume feasibility (FINDINGS 2026-11-10): density map dimensions (+0x21B8 w, +0x21BC h,
-        // +0x21C0 d) with their neighbours, and whether the 0x2F850-byte side object (+0xA08E8) exists.
+        // +0x21C0 d) with their neighbours, and whether the 0x2F850-byte side object (enSide) exists.
         int dims[16] = {};
         const void* side = nullptr;
         if (self && dumpTick % 6 == 1 && SafeRead(self + 0x21A8, dims, sizeof(dims))) {
-            SafeReadPtr(reinterpret_cast<const unsigned char*>(en) + 0xA08E8, &side);
+            SafeReadPtr(reinterpret_cast<const unsigned char*>(en) + Addr().enSide, &side);
             std::string d = "CLOUDIMPL self=";
             char t[64];
             _snprintf_s(t, _countof(t), _TRUNCATE, "%p side=%p ints@+0x21A8:", selfp, side);

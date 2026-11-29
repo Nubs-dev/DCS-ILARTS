@@ -4654,6 +4654,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     if (wcsstr(GetCommandLineW(), L"--remove-permissions"))  // the uninstaller: autoexec.cfg back as it was
         return static_cast<int>(RemovePermissions().problems.size());
+    if (const wchar_t* t = wcsstr(GetCommandLineW(), L"--test-dcs-find ")) {  // where REPAIR looks for DCS, and what it finds
+        std::wstring file = t + 16;
+        if (!file.empty() && file[0] == L'"') file = file.substr(1, file.find(L'"', 1) - 1);
+        std::wstring out;
+        for (const std::wstring& c : DcsDirCandidates()) out += L"candidate: " + c + L"\r\n";
+        std::wstring dir;
+        const std::wstring v = InstalledDcsVersion(&dir);
+        out += L"found: " + (v.empty() ? L"none" : v + L" in " + dir) + L"\r\n";
+        RepairResult r;
+        DcsCheck(r);  // only the DCS part of REPAIR: nothing is changed
+        for (const auto& n : r.problems) out += L"repair: " + n + L"\r\n";
+        for (const auto& n : r.notes) out += L"repair: " + n + L"\r\n";
+        const int n = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), static_cast<int>(out.size()), nullptr, 0, nullptr, nullptr);
+        std::string u(static_cast<size_t>(n > 0 ? n : 0), '\0');
+        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, out.c_str(), static_cast<int>(out.size()), u.data(), n, nullptr, nullptr);
+        WriteFileBytes(file, u);
+        return 0;
+    }
     StartupCheck();  // a zip installation that was never set up: say so and offer to do it
     SyncCams();  // the cameras the last DCS session offered (sources while DCS is not running)
     LoadPresets();

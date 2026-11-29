@@ -1,7 +1,7 @@
 // Opt-in engine probe + Lua 5.1 module entry point (luaopen_ILARTS).
 //
 // This is the only file that calls DCS engine code. It calls exactly three DX11Renderer
-// methods whose behaviour was verified by disassembly for DCS 2.9.25 and again for 2.9.31 (docs/FINDINGS.md):
+// methods whose behaviour was verified by disassembly for DCS 2.9.25 and again for 2.9.31 and 2.9.32 (docs/FINDINGS.md):
 //
 //   bool        isRenderTargetExists(const char* name)  - name lookup; releases its own reference
 //   const char* getResourcesList()                      - text listing of the texture manager;
@@ -13,7 +13,7 @@
 //     dx11backend.dll (so the object really is a DX11Renderer, primary base).
 //   * Each method's exported address must occupy a slot in that vtable (so the export is the
 //     implementation this object dispatches to).
-//   * bin-mt is accepted: in 2.9.31.29434 (as in 2.9.25) its modules are byte-identical to bin.
+//   * bin-mt is accepted: in 2.9.31.29434 and 2.9.32.30490 (as in 2.9.25) its modules are byte-identical to bin.
 //   * Calls run inside SEH; any exception disables all further engine calls for the session.
 //
 // Nothing here runs at load time. The Lua functions run on whatever thread DCS calls the
@@ -25,6 +25,7 @@
 #include "ilarts_version.h"
 #include "common.h"
 #include "compat.h"
+#include "dcs_build.h"
 #include "engine.h"
 #include "lso_camera.h"
 #include "plat_ui.h"
@@ -1177,7 +1178,8 @@ extern "C" __declspec(dllexport) int luaopen_ILARTS(lsodiag::lua_State* L) {
         lua.pushcclosure(L, f.fn, 0);
         lua.setfield(L, -2, f.name);
     }
-    lua.pushstring(L, "ILARTS " ILARTS_VERSION " (built " __DATE__ " " __TIME__ ", verified against DCS 2.9.31.29434)");
+    const std::string ver = "ILARTS " ILARTS_VERSION " (built " __DATE__ " " __TIME__ ", verified against DCS " + SupportedBuilds() + ")";
+    lua.pushstring(L, ver.c_str());
     lua.setfield(L, -2, "version");
     return 1;
 }

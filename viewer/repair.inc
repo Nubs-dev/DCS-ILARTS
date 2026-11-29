@@ -71,25 +71,106 @@ std::wstring SavedGamesDcs() {
         if (FileExists(c)) return c;
     return cands[0];
 }
-// DCS.exe's version ("2.9.31.29434") from where Eagle Dynamics' installer says DCS is; "" if not found.
-std::wstring InstalledDcsVersion(std::wstring* path = nullptr) {
+// The file version of an executable ("2.9.32.30490"), "" if it has none.
+std::wstring ExeVersion(const std::wstring& exe) {
+    DWORD h = 0;
+    const DWORD sz = GetFileVersionInfoSizeW(exe.c_str(), &h);
+    if (!sz) return {};
+    std::vector<uint8_t> buf(sz);
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(exe.c_str(), 0, sz, buf.data()) || !VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &len) || !fi)
+        return {};
+    wchar_t v[64];
+    swprintf_s(v, L"%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+    return v;
+}
+
+// The running DCS.exe's install folder (the one above bin / bin-mt), "" when DCS is not running.
+std::wstring RunningDcsDir() {
+    std::wstring dir;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return dir;
+    PROCESSENTRY32W pe{sizeof(pe)};
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && dir.empty(); ok = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, L"DCS.exe") != 0) continue;
+        if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
+            wchar_t exe[MAX_PATH];
+            DWORD n = MAX_PATH;
+            if (QueryFullProcessImageNameW(p, 0, exe, &n)) dir = ParentDir(exe, 2);
+            CloseHandle(p);
+        }
+    }
+    CloseHandle(snap);
+    return dir;
+}
+
+std::wstring RegString(HKEY root, const wchar_t* key, const wchar_t* value, DWORD flags = 0) {
+    wchar_t b[MAX_PATH] = {};
+    DWORD n = sizeof(b);
+    if (RegGetValueW(root, key, value, RRF_RT_REG_SZ | flags, nullptr, b, &n) != ERROR_SUCCESS) return {};
+    return b;
+}
+
+// Steam's library folders (steamapps\libraryfolders.vdf: "path" "D:\\SteamLibrary"), Steam's own folder first.
+std::vector<std::wstring> SteamLibraries() {
+    std::vector<std::wstring> libs;
+    std::wstring steam = RegString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
+    if (steam.empty()) steam = RegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", RRF_SUBKEY_WOW6432KEY);
+    if (steam.empty()) return libs;
+    for (auto& c : steam)
+        if (c == L'/') c = L'\\';
+    libs.push_back(steam);
+    const std::string vdf = ReadFileBytes(steam + L"\\steamapps\\libraryfolders.vdf");
+    for (size_t at = vdf.find("\"path\""); at != std::string::npos; at = vdf.find("\"path\"", at + 6)) {
+        const size_t a = vdf.find('"', at + 6), b = a == std::string::npos ? a : vdf.find('"', a + 1);
+        if (b == std::string::npos) break;
+        std::string p = vdf.substr(a + 1, b - a - 1);
+        std::string u;
+        for (size_t i = 0; i < p.size(); ++i) u += (p[i] == '\\' && i + 1 < p.size() && p[i + 1] == '\\') ? p[i++] : p[i];  // "\\\\" -> "\\"
+        const int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, w.data(), n);
+        if (!w.empty() && std::find_if(libs.begin(), libs.end(), [&](const std::wstring& l) { return LowerW(l) == LowerW(w); }) == libs.end())
+            libs.push_back(w);
+    }
+    return libs;
+}
+
+// DCS's install folders that could be the one in use, most likely first: the running DCS, the folder the DLL last
+// ran from ([dcs] path), Eagle Dynamics' installer (HKCU, then HKLM: the standalone and the old open beta), Steam
+// (its uninstall entry, then each library's steamapps\common\DCSWorld).
+std::vector<std::wstring> DcsDirCandidates() {
+    std::vector<std::wstring> c;
+    if (const std::wstring r = RunningDcsDir(); !r.empty()) c.push_back(r);
+    wchar_t last[MAX_PATH] = {};
+    GetPrivateProfileStringW(L"dcs", L"path", L"", last, MAX_PATH, app.iniPath.c_str());
+    if (last[0]) c.push_back(last);
     for (const wchar_t* key : {L"Software\\Eagle Dynamics\\DCS World", L"Software\\Eagle Dynamics\\DCS World OpenBeta"}) {
-        wchar_t dir[MAX_PATH] = {};
-        DWORD n = sizeof(dir);
-        if (RegGetValueW(HKEY_CURRENT_USER, key, L"Path", RRF_RT_REG_SZ, nullptr, dir, &n) != ERROR_SUCCESS) continue;
-        const std::wstring exe = std::wstring(dir) + L"\\bin\\DCS.exe";
-        DWORD h = 0;
-        const DWORD sz = GetFileVersionInfoSizeW(exe.c_str(), &h);
-        if (!sz) continue;
-        std::vector<uint8_t> buf(sz);
-        VS_FIXEDFILEINFO* fi = nullptr;
-        UINT len = 0;
-        if (!GetFileVersionInfoW(exe.c_str(), 0, sz, buf.data()) || !VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &len) || !fi)
-            continue;
-        if (path) *path = dir;
-        wchar_t v[64];
-        swprintf_s(v, L"%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
-        return v;
+        c.push_back(RegString(HKEY_CURRENT_USER, key, L"Path"));
+        c.push_back(RegString(HKEY_LOCAL_MACHINE, key, L"Path"));
+        c.push_back(RegString(HKEY_LOCAL_MACHINE, key, L"Path", RRF_SUBKEY_WOW6432KEY));
+    }
+    const wchar_t kSteamApp[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 223750";
+    c.push_back(RegString(HKEY_LOCAL_MACHINE, kSteamApp, L"InstallLocation"));
+    c.push_back(RegString(HKEY_LOCAL_MACHINE, kSteamApp, L"InstallLocation", RRF_SUBKEY_WOW6432KEY));
+    for (const std::wstring& lib : SteamLibraries()) c.push_back(lib + L"\\steamapps\\common\\DCSWorld");
+    return c;
+}
+
+// DCS.exe's version ("2.9.31.29434") and its install folder; "" if no DCS was found. The folder is remembered for
+// when DCS is installed where none of the places above say (found while it ran).
+std::wstring InstalledDcsVersion(std::wstring* path = nullptr) {
+    for (std::wstring dir : DcsDirCandidates()) {
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+        if (dir.empty()) continue;
+        for (const wchar_t* bin : {L"\\bin\\DCS.exe", L"\\bin-mt\\DCS.exe"}) {
+            const std::wstring v = ExeVersion(dir + bin);
+            if (v.empty()) continue;
+            if (path) *path = dir;
+            WritePrivateProfileStringW(L"dcs", L"path", dir.c_str(), app.iniPath.c_str());
+            return v;
+        }
     }
     return {};
 }
@@ -103,6 +184,9 @@ void RememberCompat() {
     static std::wstring last;
     if (last == v + L"|" + ver + L"|" + st) return;
     last = v + L"|" + ver + L"|" + st;
+    // where this DCS is installed (REPAIR reads its version from there; Steam and moved installs are not always in
+    // the registry)
+    if (const std::wstring dir = RunningDcsDir(); !dir.empty()) WritePrivateProfileStringW(L"dcs", L"path", dir.c_str(), app.iniPath.c_str());
     WritePrivateProfileStringW(L"dcs", L"version", v.c_str(), app.iniPath.c_str());
     WritePrivateProfileStringW(L"dcs", L"verified", ver.c_str(), app.iniPath.c_str());
     WritePrivateProfileStringW(L"dcs", L"state", st.c_str(), app.iniPath.c_str());
@@ -241,6 +325,25 @@ RepairResult RemovePermissions(bool legacy = false) {
     return r;
 }
 
+// DCS: its version, and what the DLL found on it at the last mission ([dcs], Header::compat).
+void DcsCheck(RepairResult& r) {
+    std::wstring now = InstalledDcsVersion();
+    wchar_t v[64] = {}, ver[64] = {}, st[8] = {};
+    GetPrivateProfileStringW(L"dcs", L"version", L"", v, 64, app.iniPath.c_str());
+    GetPrivateProfileStringW(L"dcs", L"verified", L"", ver, 64, app.iniPath.c_str());
+    GetPrivateProfileStringW(L"dcs", L"state", L"", st, 8, app.iniPath.c_str());
+    if (now.empty()) now = v;  // DCS not found where it usually is: the version the DLL reported at the last mission
+    if (now.empty()) {
+        r.notes.push_back(L"DCS: not checked yet - start a mission (ILARTS checks it at the first one)");
+    } else if (now == v && _wtoi(st) == 3) {
+        r.problems.push_back(L"DCS " + now + L" is not compatible with this ILARTS (newest DCS it supports: " + ver + L"): an ILARTS update is needed");
+    } else if (now == v && (_wtoi(st) == 1 || _wtoi(st) == 2)) {
+        r.notes.push_back(L"DCS " + now + L": compatible");
+    } else {
+        r.notes.push_back(L"DCS " + now + L": not checked yet - start a mission (ILARTS checks it at the first one)");
+    }
+}
+
 RepairResult Repair(bool interactive) {
     RepairResult r;
     const std::wstring sg = SavedGamesDcs(), exeDir = ExeDir();
@@ -302,21 +405,7 @@ RepairResult Repair(bool interactive) {
             r.problems.push_back(L"Virtual cameras are on but the camera component is not installed");
         }
     }
-    // DCS
-    const std::wstring now = InstalledDcsVersion();
-    wchar_t v[64] = {}, ver[64] = {}, st[8] = {};
-    GetPrivateProfileStringW(L"dcs", L"version", L"", v, 64, app.iniPath.c_str());
-    GetPrivateProfileStringW(L"dcs", L"verified", L"", ver, 64, app.iniPath.c_str());
-    GetPrivateProfileStringW(L"dcs", L"state", L"", st, 8, app.iniPath.c_str());
-    if (now.empty()) {
-        r.notes.push_back(L"DCS's installation was not found in the registry");
-    } else if (now == v && _wtoi(st) == 3) {
-        r.problems.push_back(L"DCS " + now + L" is not compatible with this ILARTS (made for " + ver + L"): an ILARTS update is needed");
-    } else if (now == v && (_wtoi(st) == 1 || _wtoi(st) == 2)) {
-        r.notes.push_back(L"DCS " + now + L": compatible");
-    } else {
-        r.notes.push_back(L"DCS " + now + L": not checked yet - start a mission (ILARTS checks it at the first one)");
-    }
+    DcsCheck(r);
     return r;
 }
 

@@ -7,6 +7,7 @@
 //
 //   own_canopy_test.exe ["C:\Program Files\Eagle Dynamics\DCS World"]
 #include "../src/own_canopy.h"
+#include "../src/dcs_build.h"
 
 #include <windows.h>
 
@@ -475,9 +476,16 @@ void TestPatches(const std::wstring& dcs) {
         return;
     }
     auto base = reinterpret_cast<unsigned char*>(ng);
+    // The addresses of the installed build (the compatibility check picks it in DCS).
+    const DcsBuild* build = FindBuild(ModuleVersion(ng));
+    printf("  NGModel.dll %s\n", ModuleVersion(ng).c_str());
+    CHECK(build != nullptr);
+    if (!build) return;
+    SelectBuild(build);
+    const uintptr_t call = build->a.ngFetchCall, slotRva = build->a.ngLodsVtbl + 0xF8;
     unsigned char before[16], vt[8];
-    memcpy(before, base + 0x3DBE0, 16);
-    memcpy(vt, base + 0x5A100, 8);
+    memcpy(before, base + call - 4, 16);
+    memcpy(vt, base + slotRva, 8);
     // Twice: a mission, then the next one after a restart (install after remove).
     for (int mission = 0; mission < 2; ++mission) {
         const size_t mark = g_lines.size();
@@ -486,23 +494,23 @@ void TestPatches(const std::wstring& dcs) {
         CHECK(why.empty());
         if (!why.empty()) break;
         void* slot = nullptr;
-        memcpy(&slot, base + 0x5A100, 8);
+        memcpy(&slot, base + slotRva, 8);
         CHECK(slot == OwnCanopyTestParseWrap());
-        CHECK(base[0x3DBE4] == 0xE8);
+        CHECK(base[call] == 0xE8);
         int32_t rel = 0;
-        memcpy(&rel, base + 0x3DBE5, 4);
-        const unsigned char* stub = base + 0x3DBE9 + rel;
+        memcpy(&rel, base + call + 1, 4);
+        const unsigned char* stub = base + call + 5 + rel;
         uint64_t target = 0;
         memcpy(&target, stub + 6, 8);
         CHECK(stub[0] == 0xFF && stub[1] == 0x25 && target == reinterpret_cast<uint64_t>(OwnCanopyTestFetchWrap()));
-        CHECK(memcmp(base + 0x3DBE0, before, 4) == 0 && memcmp(base + 0x3DBE9, before + 9, 7) == 0);
+        CHECK(memcmp(base + call - 4, before, 4) == 0 && memcmp(base + call + 5, before + 9, 7) == 0);
         OwnCanopyBuildEnd(nullptr);   // first build of the mission: the stats clock starts
         OwnCanopyTestStatsNow();      // the periodic stats line, now
         OwnCanopyBuildEnd(nullptr);
         CHECK(Lines("OWNCANOPY stats 15s:", mark) == 1);   // each mission starts with its own 15 s lines
         OwnCanopyRemove();
-        CHECK(memcmp(base + 0x3DBE0, before, 16) == 0);
-        CHECK(memcmp(base + 0x5A100, vt, 8) == 0);
+        CHECK(memcmp(base + call - 4, before, 16) == 0);
+        CHECK(memcmp(base + slotRva, vt, 8) == 0);
         CHECK(OwnCanopyStats().find("installed=0 enabled=0 ilarts_views=0") != std::string::npos);
     }
 }
