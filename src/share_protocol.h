@@ -10,10 +10,11 @@ namespace lsoshare {
 
 constexpr wchar_t kMappingName[] = L"Local\\ILARTS_Share";
 constexpr uint32_t kMagic = 0x534F534C;  // "LSOS"
-constexpr uint32_t kVersion = 9;  // 2: compat and pass blocks, 3: several passes, 4: cameras, grades, mishaps, 5: camera PTZ, 6: camera views,
+constexpr uint32_t kVersion = 10;  // 2: compat and pass blocks, 3: several passes, 4: cameras, grades, mishaps, 5: camera PTZ, 6: camera views,
                                   // 7: 6 cameras / 16 targets (the deck camera's render slots),
                                   // 8: whose passes (auto recording filter), mission name
                                   // 9: each camera's pose (the viewer's camera tuning panel)
+                                  // 10: a ring of copies per target instead of the keyed mutex (rings[])
 constexpr int kMaxTargets = 16;  // 4 of the PLAT and the station, then 2 per camera (LDR, HDR)
 constexpr int kMaxCameras = 6;   // ISLAND and the deck camera's render slots
 constexpr char kViewHangar = 'H';  // CameraViews::names[k][23]: a hangar deck position (it never tracks)
@@ -23,8 +24,12 @@ constexpr int kMaxViews = 16;  // v6: views (positions) one camera can be put at
 //   handleName: name of the NT handle (IDXGIResource1::CreateSharedHandle); open it with
 //               ID3D11Device1::OpenSharedResourceByName. Changes whenever generation changes.
 //   format:     DXGI_FORMAT of the shared texture (same as the DCS source).
-//   Synchronisation: IDXGIKeyedMutex, key 0 for both sides. Producer uses timeout 0 (never blocks
-//   DCS); consumers should hold the mutex only long enough to copy into their own texture.
+//   Synchronisation (v10): no keyed mutex. Each target is a ring of kRing textures named handleName + "_r0" ..
+//   "_r4", with each one's state in Header::rings (share_ring.h). DCS writes a free one, and marks it ready once
+//   its own event query says the copy has finished on the GPU; the viewer copies the newest ready one into its
+//   own texture while it holds it as "reading", and gives it back once its own query says that copy has finished.
+//   Neither side ever waits for the other. (Up to v9 a keyed mutex: DCS's AcquireSync, timeout 0, still waited
+//   for the viewer's queued GPU copy to finish - 20-45 ms render-thread stalls, 2026-11-28 FRAMEPACE log.)
 struct TargetSlot {
     char name[32];
     wchar_t handleName[96];
@@ -227,6 +232,15 @@ struct Header {
         float pos[3], look[3];
         float fovDeg;  // horizontal
     } camPose[kMaxCameras];
+
+    // Version 10 ---------------------------------------------------------------------------------------
+    // Each target's ring of copies (share_ring.h). latest = the newest copy DCS has finished (-1 none); state[k] =
+    // kBufFree / kBufWriting (DCS) / kBufReady / kBufReading (the viewer), changed only with InterlockedCompareExchange
+    // (DCS: free or ready -> writing -> ready; the viewer: ready -> reading -> ready). Reset when generation changes.
+    struct TargetRing {
+        volatile LONG latest;
+        volatile LONG state[5];
+    } rings[kMaxTargets];
 };
 
 constexpr uint32_t kPassOwn = 1, kPassSection = 2, kPassFlight = 4;  // Header::passFlags bits

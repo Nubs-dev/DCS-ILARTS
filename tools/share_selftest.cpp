@@ -1,8 +1,9 @@
 // Offline self-test of the Phase 5 sharing mechanism (no DCS involved).
-// For each format DCS uses: create a texture with exactly the producer's flags on device A,
-// publish it as a named NT handle, open it by name on an independent device B, synchronise with
-// the keyed mutex (key 0), copy, read back on B and compare with what A wrote.
-
+// For each format DCS uses: create a ring of textures with exactly the producer's flags on device A, publish them
+// as named NT handles, open them by name on an independent device B, and run the ring (src/share_ring.h) as DCS
+// and the viewer do: A copies frames into free buffers and publishes each once its event query has finished, B
+// takes the newest, copies it out and reads it back. Checks the pixels of every frame B takes, that a buffer B holds
+// is never handed to A, and that A finds a free buffer every frame while B holds one (A never waits).
 #include <windows.h>
 
 #include <d3d11_1.h>
@@ -18,6 +19,7 @@
 
 #include "../src/bench_protocol.h"
 #include "../src/share_protocol.h"
+#include "../src/share_ring.h"
 
 template <typename T>
 void SafeRelease(T*& p) {
@@ -32,14 +34,27 @@ bool MakeDevice(IDXGIAdapter1* a, ID3D11Device** d, ID3D11DeviceContext** c) {
     return SUCCEEDED(D3D11CreateDevice(a, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, d, nullptr, c));
 }
 
+bool WaitQuery(ID3D11DeviceContext* ctx, ID3D11Query* q) {  // test only: the real sides never wait
+    ctx->Flush();
+    for (int i = 0; i < 1000; ++i) {
+        if (ctx->GetData(q, nullptr, 0, 0) == S_OK) return true;
+        Sleep(1);
+    }
+    return false;
+}
+
 bool TestFormat(IDXGIAdapter1* adapter, DXGI_FORMAT fmt, const char* name, uint32_t pattern) {
     ID3D11Device *devA = nullptr, *devB = nullptr;
     ID3D11DeviceContext *ctxA = nullptr, *ctxB = nullptr;
-    ID3D11Texture2D *src = nullptr, *shared = nullptr, *opened = nullptr, *staging = nullptr;
-    IDXGIKeyedMutex *kmA = nullptr, *kmB = nullptr;
-    IDXGIResource1* res1 = nullptr;
+    ID3D11Texture2D *src = nullptr, *staging = nullptr;
+    ID3D11Texture2D* shared[lsoshare::kRing] = {};
+    ID3D11Texture2D* opened[lsoshare::kRing] = {};
+    ID3D11Query* doneA[lsoshare::kRing] = {};
+    ID3D11Query* doneB = nullptr;
+    HANDLE handle[lsoshare::kRing] = {};
     ID3D11Device1* devB1 = nullptr;
-    HANDLE handle = nullptr;
+    lsoshare::Header::TargetRing ring{};
+    lsoshare::RingReset(ring);
     bool ok = false;
     const UINT W = 64, H = 32;
     wchar_t handleName[64];
@@ -49,7 +64,7 @@ bool TestFormat(IDXGIAdapter1* adapter, DXGI_FORMAT fmt, const char* name, uint3
             printf("  %s: device creation failed\n", name);
             break;
         }
-        // "DCS" source texture with known contents (render target + SRV, like DCS's).
+        // "DCS" source texture (render target + SRV, like DCS's); each frame gets new contents.
         std::vector<uint32_t> px(W * H, pattern);
         D3D11_TEXTURE2D_DESC d{W, H, 1, 1, fmt, {1, 0}, D3D11_USAGE_DEFAULT,
                                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
@@ -57,63 +72,88 @@ bool TestFormat(IDXGIAdapter1* adapter, DXGI_FORMAT fmt, const char* name, uint3
         HRESULT hr = devA->CreateTexture2D(&d, &init, &src);
         if (FAILED(hr)) { printf("  %s: source create hr=0x%08lX\n", name, hr); break; }
 
-        // Producer's shared copy (identical flags to src/share.cpp CreateShared).
+        // Producer's ring (identical flags and names to src/share.cpp CreateShared).
         D3D11_TEXTURE2D_DESC sd = d;
-        sd.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        hr = devA->CreateTexture2D(&sd, nullptr, &shared);
-        if (FAILED(hr)) { printf("  %s: shared create hr=0x%08lX  <-- format not shareable\n", name, hr); break; }
-        shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&kmA));
-        shared->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&res1));
-        hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, handleName, &handle);
-        if (FAILED(hr)) { printf("  %s: CreateSharedHandle hr=0x%08lX\n", name, hr); break; }
-
-        // Producer frame: AcquireSync(0, 0) -> copy -> ReleaseSync(0)
-        hr = kmA->AcquireSync(0, 0);
-        if (hr != S_OK) { printf("  %s: producer AcquireSync hr=0x%08lX\n", name, hr); break; }
-        ctxA->CopySubresourceRegion(shared, 0, 0, 0, 0, src, 0, nullptr);
-        kmA->ReleaseSync(0);
+        sd.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+        const D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        for (int k = 0; k < lsoshare::kRing && SUCCEEDED(hr); ++k) {
+            hr = devA->CreateTexture2D(&sd, nullptr, &shared[k]);
+            if (FAILED(hr)) { printf("  %s: shared create hr=0x%08lX  <-- format not shareable\n", name, hr); break; }
+            IDXGIResource1* res1 = nullptr;
+            shared[k]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&res1));
+            wchar_t n[80];
+            swprintf_s(n, L"%s_r%d", handleName, k);
+            hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, n, &handle[k]);
+            SafeRelease(res1);
+            if (FAILED(hr)) { printf("  %s: CreateSharedHandle hr=0x%08lX\n", name, hr); break; }
+            hr = devA->CreateQuery(&qd, &doneA[k]);
+        }
+        if (FAILED(hr)) break;
 
         // Consumer: open by name on an independent device.
         devB->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&devB1));
-        hr = devB1->OpenSharedResourceByName(handleName, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                             __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&opened));
+        for (int k = 0; k < lsoshare::kRing && SUCCEEDED(hr); ++k) {
+            wchar_t n[80];
+            swprintf_s(n, L"%s_r%d", handleName, k);
+            hr = devB1->OpenSharedResourceByName(n, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, __uuidof(ID3D11Texture2D),
+                                                 reinterpret_cast<void**>(&opened[k]));
+        }
         if (FAILED(hr)) { printf("  %s: OpenSharedResourceByName hr=0x%08lX\n", name, hr); break; }
-        opened->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&kmB));
+        devB->CreateQuery(&qd, &doneB);
         D3D11_TEXTURE2D_DESC st = d;
         st.Usage = D3D11_USAGE_STAGING;
         st.BindFlags = 0;
         st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         devB->CreateTexture2D(&st, nullptr, &staging);
-        hr = kmB->AcquireSync(0, 1000);
-        if (hr != S_OK) { printf("  %s: consumer AcquireSync hr=0x%08lX\n", name, hr); break; }
-        ctxB->CopyResource(staging, opened);
-        kmB->ReleaseSync(0);
 
-        // While B is idle, the producer must be able to acquire again with timeout 0.
-        hr = kmA->AcquireSync(0, 0);
-        bool reacquire = hr == S_OK;
-        if (reacquire) kmA->ReleaseSync(0);
-
-        D3D11_MAPPED_SUBRESOURCE m{};
-        hr = ctxB->Map(staging, 0, D3D11_MAP_READ, 0, &m);
-        if (FAILED(hr)) { printf("  %s: Map hr=0x%08lX\n", name, hr); break; }
+        // 12 frames: A writes frame f (pattern + f) and publishes it; B takes the newest, and holds it while A
+        // writes the next two frames (A must find free buffers and never get the held one), then checks it.
         size_t bad = 0;
-        for (UINT y = 0; y < H; ++y)
-            for (UINT x = 0; x < W; ++x)
-                if (static_cast<const uint32_t*>(m.pData)[y * (m.RowPitch / 4) + x] != pattern) ++bad;
-        ctxB->Unmap(staging, 0);
-        printf("  %-16s shared create OK, open-by-name OK, keyed mutex OK, producer re-acquire %s, pixels %s (%zu bad)\n",
-               name, reacquire ? "OK" : "FAILED", bad ? "MISMATCH" : "match", bad);
-        ok = bad == 0 && reacquire;
+        int taken = 0, claimFailed = 0, heldHanded = 0;
+        for (int f = 0; f < 12 && bad == 0; ++f) {
+            std::fill(px.begin(), px.end(), pattern + static_cast<uint32_t>(f));
+            ctxA->UpdateSubresource(src, 0, nullptr, px.data(), W * 4, 0);
+            const int k = lsoshare::RingClaim(ring);
+            if (k < 0) { ++claimFailed; continue; }
+            ctxA->CopySubresourceRegion(shared[k], 0, 0, 0, 0, src, 0, nullptr);
+            ctxA->End(doneA[k]);
+            if (!WaitQuery(ctxA, doneA[k])) { printf("  %s: producer query never finished\n", name); break; }
+            lsoshare::RingPublish(ring, k);
+            if (f % 3 != 0) continue;
+            const int r = lsoshare::RingAcquire(ring);
+            if (r != k) { printf("  %s: frame %d: consumer got buffer %d, newest is %d\n", name, f, r, k); ++bad; break; }
+            ctxB->CopyResource(staging, opened[r]);
+            ctxB->End(doneB);
+            for (int g = 1; g <= 2; ++g) {  // A keeps going while B holds r
+                const int k2 = lsoshare::RingClaim(ring);
+                if (k2 < 0) ++claimFailed;
+                else if (k2 == r) ++heldHanded;
+                else lsoshare::RingAbandon(ring, k2);
+            }
+            if (!WaitQuery(ctxB, doneB)) { printf("  %s: consumer query never finished\n", name); break; }
+            lsoshare::RingRelease(ring, r);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            hr = ctxB->Map(staging, 0, D3D11_MAP_READ, 0, &m);
+            if (FAILED(hr)) { printf("  %s: Map hr=0x%08lX\n", name, hr); break; }
+            for (UINT y = 0; y < H; ++y)
+                for (UINT x = 0; x < W; ++x)
+                    if (static_cast<const uint32_t*>(m.pData)[y * (m.RowPitch / 4) + x] != pattern + static_cast<uint32_t>(f)) ++bad;
+            ctxB->Unmap(staging, 0);
+            ++taken;
+        }
+        printf("  %-16s ring of %d shared OK, open-by-name OK, frames taken %d, producer claims refused %d, held buffer handed out %d, pixels %s (%zu bad)\n",
+               name, lsoshare::kRing, taken, claimFailed, heldHanded, bad ? "MISMATCH" : "match", bad);
+        ok = bad == 0 && taken == 4 && claimFailed == 0 && heldHanded == 0;
     } while (false);
     SafeRelease(staging);
-    SafeRelease(kmB);
-    SafeRelease(opened);
+    SafeRelease(doneB);
+    for (int k = 0; k < lsoshare::kRing; ++k) {
+        SafeRelease(opened[k]);
+        SafeRelease(doneA[k]);
+        SafeRelease(shared[k]);
+        if (handle[k]) CloseHandle(handle[k]);
+    }
     SafeRelease(devB1);
-    if (handle) CloseHandle(handle);
-    SafeRelease(res1);
-    SafeRelease(kmA);
-    SafeRelease(shared);
     SafeRelease(src);
     SafeRelease(ctxB);
     SafeRelease(devB);
@@ -123,7 +163,7 @@ bool TestFormat(IDXGIAdapter1* adapter, DXGI_FORMAT fmt, const char* name, uint3
 }
 
 // --serve <seconds> [--mission NAME ...] [--mission-every S] <capture.dds> [capture.dds ...]: publishes captured
-// DCS frames through the real sharing protocol (same mapping, flags, keyed mutex and naming as src/share.cpp) so the
+// DCS frames through the real sharing protocol (same mapping, flags, ring and naming as src/share.cpp) so the
 // viewer can be tested without DCS. Target name = file name up to the first '-' (e.g. LSOFRAME-2026...dds); several
 // files with the same name are a sequence (--fps).
 // Uses the adapter with the most dedicated VRAM (the discrete GPU DCS uses).
@@ -530,9 +570,11 @@ struct Served {
     std::string name;
     ID3D11Texture2D* src = nullptr;
     std::vector<ID3D11Texture2D*> more;  // a sequence's further frames (src is the first)
-    ID3D11Texture2D* shared = nullptr;
-    IDXGIKeyedMutex* km = nullptr;
-    HANDLE handle = nullptr;
+    ID3D11Texture2D* shared[lsoshare::kRing] = {};  // the ring, as src/share.cpp makes it (share_ring.h)
+    HANDLE handle[lsoshare::kRing] = {};
+    ID3D11Query* done[lsoshare::kRing] = {};
+    unsigned long long issued[lsoshare::kRing] = {};  // copy number in flight (0 = none)
+    unsigned long long seq = 0;
     int cam = -1;  // --cams: the camera whose picture this is (copied only while it renders)
 };
 
@@ -646,15 +688,21 @@ int Serve(int seconds, int files, wchar_t** paths, const std::vector<std::wstrin
             hr = dev->CreateTexture2D(&d, &mi, &t);
             if (SUCCEEDED(hr)) s.more.push_back(t);
         }
-        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-        if (SUCCEEDED(hr)) hr = dev->CreateTexture2D(&d, nullptr, &s.shared);
-        IDXGIResource1* r1 = nullptr;
+        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
         wchar_t handleName[96];
         swprintf_s(handleName, L"Local\\DCS_LSO_%S_%lu_1", s.name.c_str(), GetCurrentProcessId());
-        if (SUCCEEDED(hr)) hr = s.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&s.km));
-        if (SUCCEEDED(hr)) hr = s.shared->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&r1));
-        if (SUCCEEDED(hr)) hr = r1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, handleName, &s.handle);
-        SafeRelease(r1);
+        for (int k = 0; k < lsoshare::kRing && SUCCEEDED(hr); ++k) {
+            hr = dev->CreateTexture2D(&d, nullptr, &s.shared[k]);
+            IDXGIResource1* r1 = nullptr;
+            wchar_t name[104];
+            swprintf_s(name, L"%s_r%d", handleName, k);
+            if (SUCCEEDED(hr)) hr = s.shared[k]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&r1));
+            if (SUCCEEDED(hr)) hr = r1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, name, &s.handle[k]);
+            SafeRelease(r1);
+            const D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+            if (SUCCEEDED(hr)) hr = dev->CreateQuery(&qd, &s.done[k]);
+        }
+        lsoshare::RingReset(hdr->rings[i]);
         if (FAILED(hr)) { printf("shared setup failed for %s hr=0x%08lX\n", s.name.c_str(), hr); return 1; }
         auto& slot = hdr->targets[i];
         strncpy_s(slot.name, s.name.c_str(), _TRUNCATE);
@@ -712,20 +760,32 @@ int Serve(int seconds, int files, wchar_t** paths, const std::vector<std::wstrin
         for (int i = 0; i < count + camCount; ++i) {
             Served& s = served[i];
             if (s.cam >= 0 && !hdr->cameras[s.cam].enabled) continue;  // a camera DCS does not render: no frames
-            if (s.km->AcquireSync(0, 0) == S_OK) {
+            // as src/share.cpp: the finished copies become the newest picture (oldest first), then one more
+            for (;;) {
+                int oldest = -1;
+                for (int k = 0; k < lsoshare::kRing; ++k)
+                    if (s.issued[k] && (oldest < 0 || s.issued[k] < s.issued[oldest])) oldest = k;
+                if (oldest < 0 || ctx->GetData(s.done[oldest], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) break;
+                s.issued[oldest] = 0;
+                lsoshare::RingPublish(hdr->rings[i], oldest);
+                InterlockedIncrement64(&hdr->targets[i].frameCounter);
+                ++copies;
+            }
+            const int k = lsoshare::RingClaim(hdr->rings[i]);
+            if (k >= 0) {
                 ID3D11Texture2D* src = s.src;
                 if (!s.more.empty()) {
                     const size_t f = static_cast<size_t>((GetTickCount64() - begin) * g_seqFps / 1000.0) % (s.more.size() + 1);
                     if (f) src = s.more[f - 1];
                 }
-                ctx->CopyResource(s.shared, src);
-                s.km->ReleaseSync(0);
-                InterlockedIncrement64(&hdr->targets[i].frameCounter);
-                ++copies;
+                ctx->CopyResource(s.shared[k], src);
+                ctx->End(s.done[k]);
+                s.issued[k] = ++s.seq;
             } else {
                 ++skipped;
             }
         }
+        ctx->Flush();  // DCS's Present does this; the queries finish only once the copies are submitted
         Sleep(16);
     }
     printf("served copies=%llu skipped=%llu\n", copies, skipped);
@@ -734,9 +794,11 @@ int Serve(int seconds, int files, wchar_t** paths, const std::vector<std::wstrin
     UnmapViewOfFile(hdr);
     CloseHandle(map);
     for (auto& s : served) {
-        CloseHandle(s.handle);
-        SafeRelease(s.km);
-        SafeRelease(s.shared);
+        for (int k = 0; k < lsoshare::kRing; ++k) {
+            if (s.handle[k]) CloseHandle(s.handle[k]);
+            SafeRelease(s.done[k]);
+            SafeRelease(s.shared[k]);
+        }
         SafeRelease(s.src);
         for (auto*& t : s.more) SafeRelease(t);
     }

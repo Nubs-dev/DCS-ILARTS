@@ -26,6 +26,9 @@ NOT TESTED WITH OTHER MODS: ILARTS has not been tested for compatibility with an
 terrain, shader or sound mods, ReShade, VR toolkits, overlays). If something misbehaves, disable your other
 mods to find the conflict, then report it with the log.
 
+TESTED WITH THE F/A-18C HORNET ONLY: ILARTS has only been tested alongside the DCS F/A-18C Hornet. If you
+fly another module and something doesn't work, report it in the #ilarts-issues forum on Discord.
+
 Downloads, source and problem reports: https://github.com/Nubs-dev/DCS-ILARTS
 You can also report bugs in the #ilarts-issues forum on Discord: https://discord.gg/qsjedwKHNr
 Videos: https://www.youtube.com/@Nubs-dev

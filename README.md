@@ -56,6 +56,11 @@ replay, a black box and live outputs to OBS, Discord and streaming services are 
 > another mod misbehaves with ILARTS installed, disable your other mods to find the conflict, then report it with
 > the log.
 
+> [!NOTE]
+> **Tested with the F/A-18C Hornet only.** DCS ILARTS has only been tested alongside the DCS F/A-18C Hornet. If you
+> fly another module and something doesn't work, report it in the #ilarts-issues forum on
+> [Discord](https://discord.gg/qsjedwKHNr).
+
 ## Install
 
 Download one of these from [Releases](../../releases):

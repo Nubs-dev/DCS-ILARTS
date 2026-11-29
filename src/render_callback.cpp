@@ -4,6 +4,7 @@
 #include "common.h"
 #include "compat.h"
 #include "engine.h"
+#include "frame_pace.h"
 
 #include <atomic>
 
@@ -37,6 +38,7 @@ void OnEvent(int ev) {
         g_renderThread.compare_exchange_strong(expected, tid);
         g_calls.fetch_add(1, std::memory_order_relaxed);
         BenchFrame();  // the benchmark's frame timer (bench.cpp; nothing unless a run is under way)
+        PaceFrame();   // FRAMEPACE lines (frame_pace.h)
     }
     if (RenderFrameFn fn = g_fn.load(std::memory_order_acquire)) fn(ev);
 }

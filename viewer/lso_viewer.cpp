@@ -19,8 +19,9 @@
 // bitrate_kbps, quality (replay buffer JPEG 0-100), encoder (auto / hardware / software).
 // Settings persist in ILARTS.ini next to the executable.
 //
-// Sharing protocol: src/share_protocol.h. Every shared target is opened and kept in sync (copied into
-// the viewer's own texture under the keyed mutex, key 0, short hold). When the DLL reports that the running
+// Sharing protocol: src/share_protocol.h. Every shared target is opened and kept in sync (its newest finished copy
+// in DCS's ring copied into the viewer's own texture, the buffer held until that copy has finished on the viewer's
+// GPU queue: src/share_ring.h; neither side waits). When the DLL reports that the running
 // DCS is not compatible (Header::compat), the console's monitors say so instead.
 //
 // PLAT processing (feeds 1 and 2 share it):
@@ -85,6 +86,7 @@
 #include <vector>
 
 #include "../src/share_protocol.h"
+#include "../src/share_ring.h"
 #include "../src/bench_protocol.h"
 #include "ilarts_version.h"  // <build>/generated, from src/version.h.in
 // A development build (built without -DDCS_ILARTS_VERSION): the only one with the Developer settings (camera tuning).
@@ -488,8 +490,10 @@ constexpr int kAnalyses = 1 + kMaxLogical;
 struct Target {
     char name[32] = {};
     LONG generation = -1;
-    ID3D11Texture2D* shared = nullptr;
-    IDXGIKeyedMutex* mutex = nullptr;
+    ID3D11Texture2D* shared[lsoshare::kRing] = {};  // DCS's ring (share_ring.h)
+    lsoshare::Header::TargetRing* ring = nullptr;    // its states (the writable mapping; null = read-only)
+    int reading = -1;                                // the ring buffer held while our copy out of it runs
+    ID3D11Query* copied = nullptr;                   // event query behind that copy
     ID3D11Texture2D* local = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
     UINT w = 0, h = 0;
@@ -499,10 +503,13 @@ struct Target {
     int fpsCount = 0;
     ULONGLONG fpsStart = 0;
     void close() {
+        if (ring && reading >= 0) lsoshare::RingRelease(*ring, reading);
+        reading = -1;
+        ring = nullptr;
+        SafeRelease(copied);
         SafeRelease(srv);
         SafeRelease(local);
-        SafeRelease(mutex);
-        SafeRelease(shared);
+        for (auto*& r : shared) SafeRelease(r);
         generation = -1;
         lastFrame = -1;
         fps = 0;
@@ -1497,14 +1504,20 @@ bool CreateDevice(LUID luid) {
     return true;
 }
 
-bool OpenTarget(Target& t, const lsoshare::TargetSlot& s) {
+bool OpenTarget(Target& t, const lsoshare::TargetSlot& s, int slot) {
     t.close();
-    HRESULT hr = app.dev1->OpenSharedResourceByName(s.handleName, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                                    __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t.shared));
-    if (SUCCEEDED(hr)) hr = t.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&t.mutex));
+    HRESULT hr = S_OK;
+    for (int k = 0; k < lsoshare::kRing && SUCCEEDED(hr); ++k) {
+        wchar_t name[_countof(s.handleName) + 8];
+        swprintf_s(name, L"%s_r%d", s.handleName, k);
+        hr = app.dev1->OpenSharedResourceByName(name, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, __uuidof(ID3D11Texture2D),
+                                                reinterpret_cast<void**>(&t.shared[k]));
+    }
+    const D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+    if (SUCCEEDED(hr)) hr = app.dev->CreateQuery(&qd, &t.copied);
     D3D11_TEXTURE2D_DESC d{};
     if (SUCCEEDED(hr)) {
-        t.shared->GetDesc(&d);
+        t.shared[0]->GetDesc(&d);
         d.MiscFlags = 0;
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         hr = app.dev->CreateTexture2D(&d, nullptr, &t.local);
@@ -1516,6 +1529,7 @@ bool OpenTarget(Target& t, const lsoshare::TargetSlot& s) {
     }
     t.w = d.Width;
     t.h = d.Height;
+    t.ring = app.headerW ? &app.headerW->rings[slot] : nullptr;
     strncpy_s(t.name, s.name, _TRUNCATE);
     return true;
 }
@@ -1978,16 +1992,28 @@ void Update() {
             continue;
         }
         if (s.generation != t.generation) {
-            if (!OpenTarget(t, s)) continue;
+            if (!OpenTarget(t, s, static_cast<int>(i))) continue;
             t.generation = s.generation;
         }
+        // the buffer held for the last copy goes back once that copy has finished on our queue (never waits)
+        if (t.reading >= 0 && app.ctx->GetData(t.copied, nullptr, 0, 0) == S_OK) {
+            lsoshare::RingRelease(*t.ring, t.reading);
+            t.reading = -1;
+        }
         LONG64 frame = s.frameCounter;
-        if (frame != t.lastFrame && t.mutex->AcquireSync(0, 5) == S_OK) {
-            app.ctx->CopyResource(t.local, t.shared);
-            t.mutex->ReleaseSync(0);
-            t.lastFrame = frame;
-            t.fresh = true;
-            ++t.fpsCount;
+        if (frame != t.lastFrame && t.reading < 0) {
+            // the newest copy DCS has finished; without write access to the mapping (cannot hold it) taken as it is
+            const int k = t.ring ? lsoshare::RingAcquire(*t.ring) : app.header->rings[i].latest;
+            if (k >= 0 && k < lsoshare::kRing) {
+                app.ctx->CopyResource(t.local, t.shared[k]);
+                if (t.ring) {
+                    app.ctx->End(t.copied);
+                    t.reading = k;
+                }
+                t.lastFrame = frame;
+                t.fresh = true;
+                ++t.fpsCount;
+            }
         }
     }
     {

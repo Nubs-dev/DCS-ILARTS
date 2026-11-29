@@ -549,7 +549,7 @@ right value and 20-40x too high.
 Testing without DCS:
 
 ```powershell
-build\Release\share_selftest.exe                                   # sharing self-test, both GPUs
+build\Release\share_selftest.exe                                   # sharing self-test (the ring), both GPUs
 build\Release\share_selftest.exe --serve 60 <LSOFRAME-*.dds>       # publish a captured frame (seconds, then the frame)
 build\Release\share_selftest.exe --serve 60 --fps 8 <LSOFRAME-rain-*.dds> <hdrBufferMFD32-rain-*.dds>  # a sequence: same-named files are frames
 build\Release\share_selftest.exe --serve 42 --passes 1:7,6,4,0 <LSOFRAME-*.dds>  # also fake passes: ownAircraft, then each pass's flags
@@ -696,6 +696,40 @@ ILARTS writes it at once): without that the last stage showed 0 encoded frames. 
 `benchmark report: <path>`. The lamp is checked through the page (`state.bench`, the `[data-b=benchLamp]` button's
 `hidden`, its `.lamp`'s computed opacity over a second for the flashing). Run it in the scratch copy (renamed
 `kMappingName`, `LOCALAPPDATA` pointed at a scratch folder, which also takes the report).
+
+### Shared pictures: the ring (protocol v10)
+
+`src/share_ring.h`, used by src/share.cpp, the viewer and share_selftest: each target is a ring of `kRing` (5)
+textures on DCS's device (`MISC_SHARED_NTHANDLE | MISC_SHARED`, NT handles `Local\DCS_LSO_<name>_<pid>_<gen>_r0`
+.. `_r4`), with each buffer's state and the newest finished one in `Header::rings[slot]`. On the render thread,
+for each target every frame: `Finish` publishes the copies whose event query has finished (`GetData` with
+`DONOTFLUSH`, oldest first: `RingPublish`, `frameCounter` + 1, `lastCopyQpc` = when that copy was issued) and takes
+back a buffer the viewer has held over 2 s; `RingClaim` takes a free buffer, else a ready one that is not the
+newest (none: `skipped` + 1); the copy and `End(query)` follow. The viewer (`Update`): when the frame counter has
+moved and it holds nothing, `RingAcquire` (newest, ready -> reading), `CopyResource` into its own texture,
+`End(query)`; once that query has finished, `RingRelease` (reading -> ready). A viewer without write access to the
+mapping copies the newest without holding it. No keyed mutex: its `AcquireSync(0, 0)` waited for the viewer's
+queued GPU copy (docs/FINDINGS.md, 2026-11-28). `share_selftest` with no arguments runs the ring on two devices for
+both formats on every adapter: 12 frames, the newest taken every third one and checked pixel by pixel, the
+producer still finding free buffers while the consumer holds one.
+
+### Frame pacing (FRAMEPACE lines)
+
+`src/frame_pace.cpp`: whether DCS's long frames line up with ILARTS's own work. The renderer callback writes each
+EndFrame's QPC time into a ring (`PaceFrame`, render_callback.cpp); each kind of work writes its spans into a ring of
+its own from the one thread that does it: the hook's once-a-second `step` (0), its once-a-second carrier tick
+(`carrierTick`: carriers, cue panel, cameras; 1) and its whole per-frame callback (2), all through `diag.pace('begin' |
+'end', kind)` on Main, and on the render thread the share's EndFrame work (copies) and its once-a-second render target
+checks (`Revalidate`, the cameras' existence probes). Every 30 s while sharing runs the hook logs
+`FRAMEPACE <diag.pace('report')>` for the frames since the previous line (the first covers the 30 s after sharing
+starts): frames, fps, median / 99% / max frame time; the long frames (over 1.5x the median and at least 4 ms over
+it), how many came in groups less than 0.25 s apart and the median time between groups; for each kind how many long
+frames had a span of it of at least 0.5 ms overlapping that frame or the one before (Main prepares a frame before
+the render thread draws it), and how many had none; each kind's count / average / max ms; the three longest frames
+with the work beside them. One writer per ring, no locks; nothing is installed for it beyond the share's renderer
+callback. `frame_pace_test` (tools/frame_pace_test.cpp) checks the arithmetic on made-up frames (a pair of long frames
+once a second beside a carrier tick and a hook step, the same with no work, too few frames) and the rings from two
+threads (two reports in a row cover only their own frames).
 
 ## DCS compatibility check (after DCS updates)
 

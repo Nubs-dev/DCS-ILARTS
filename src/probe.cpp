@@ -41,6 +41,7 @@
 #include "own_canopy.h"
 #include "plat_cam.h"
 #include "extra_cams.h"
+#include "frame_pace.h"
 #include "mfd.h"
 #include "render_callback.h"
 #include "share.h"
@@ -433,6 +434,24 @@ int L_frame_count(lua_State* L) {
     char b[32];
     _snprintf_s(b, _countof(b), _TRUNCATE, "%lld", ShareFrameCount());
     lua.pushstring(L, b);
+    return 1;
+}
+
+// ILARTS.pace('begin' | 'end', kind)   the hook's own work (frame_pace.h: 0 step, 1 carrier tick, 2 frame callback)
+// ILARTS.pace('report') -> summary | nil   frames and work since the last report (FRAMEPACE lines)
+int L_pace(lua_State* L) {
+    const char* a = lua.gettop(L) >= 1 ? lua.tolstring(L, 1, nullptr) : nullptr;
+    if (!a) return 0;
+    const int kind = lua.gettop(L) >= 2 ? static_cast<int>(lua.tonumber(L, 2)) : -1;
+    if (kind >= kPaceStep && kind <= kPaceFrame) {
+        if (!strcmp(a, "begin")) PaceBegin(kind);
+        else if (!strcmp(a, "end")) PaceEnd(kind);
+        return 0;
+    }
+    if (strcmp(a, "report") != 0) return 0;
+    const std::string r = PaceReport();
+    if (r.empty()) lua.pushnil(L);
+    else lua.pushstring(L, r.c_str());
     return 1;
 }
 
@@ -1151,7 +1170,7 @@ extern "C" __declspec(dllexport) int luaopen_ILARTS(lsodiag::lua_State* L) {
                {"share_cameras", L_share_cameras}, {"share_camera_control", L_share_camera_control},
                {"bench", L_bench},
                {"share_camera_view", L_share_camera_view}, {"share_camera_views", L_share_camera_views}, {"share_mishap", L_share_mishap},
-               {"share_retarget", L_share_retarget}, {"frame_count", L_frame_count}, {"rt_exists", L_rt_exists}, {"extra_cam", L_extra_cam},
+               {"share_retarget", L_share_retarget}, {"frame_count", L_frame_count}, {"rt_exists", L_rt_exists}, {"pace", L_pace}, {"extra_cam", L_extra_cam},
                {"mfd_viewports", L_mfd_viewports}, {"mark_lsoframe", L_mark_lsoframe},
                {"renderer_callbacks", L_renderer_callbacks}, {"lso_camera", L_lso_camera}, {"keep_plat", L_keep_plat}, {"plat_ui", L_plat_ui}, {"view_calls", L_view_calls}, {"clouds", L_clouds}, {"plat_origin", L_plat_origin}, {"map_objects", L_map_objects},{"memscan", L_memscan}, {"hull_scan", L_hull_scan}, {"hull_refresh", L_hull_refresh}, {"own_canopy", L_own_canopy},{"night_sky", L_night_sky},{"rain", L_rain},{"plat_cam", L_plat_cam}, {"sc_override", L_sc_override}, {"set_mfd_resolution", L_set_mfd_resolution}, {"log", L_log}, {"logpath", L_logpath}, {"launch_viewer", L_launch_viewer}};
     for (const auto& f : fns) {

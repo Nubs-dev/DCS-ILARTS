@@ -2986,7 +2986,7 @@ local function deckTrace(now)
     end
 end
 
-function callbacks.onSimulationFrame()
+local function simulationFrame()
     if not state then return end
     local now = API.getRealTime()
     -- per-frame PLAT camera pose sample (POSETRACE lines: does the heading advance smoothly?)
@@ -3027,7 +3027,9 @@ function callbacks.onSimulationFrame()
         -- carrier list / selection (viewer, station visit, default), once a second
         if now >= (state.carrierAt or 0) then
             state.carrierAt = now + 1
+            if diag.pace then diag.pace('begin', 1) end
             local okc, errc = pcall(carrierTick, now)
+            if diag.pace then diag.pace('end', 1) end
             if not okc and errc ~= state.carrierErr then
                 state.carrierErr = errc
                 diag.log('PLATCAM carrier tick error: ' .. tostring(errc))
@@ -3179,7 +3181,9 @@ function callbacks.onSimulationFrame()
     end
     if now < state.next then return end
     state.next = now + 1
+    if diag.pace then diag.pace('begin', 0) end
     local good, err = pcall(step, now)
+    if diag.pace then diag.pace('end', 0) end
     if not good then
         log.write('ILARTS', log.ERROR, 'step failed, disabling: ' .. tostring(err))
         if state.keepPlat then pcall(diag.keep_plat, false) end
@@ -3197,6 +3201,28 @@ function callbacks.onSimulationFrame()
         if state.bench then pcall(diag.bench, 'ended', 'ILARTS stopped (error)') end
         pcall(diag.share_stop)
         state = nil
+    end
+end
+
+-- DCS's frame times and ILARTS's own work (frame_pace.h): a FRAMEPACE line every PACE_PERIOD s while sharing runs
+-- (the frame timer is the share's renderer callback). Each line covers the frames since the previous one: the
+-- median and the long ones, and which of ILARTS's work overlapped those.
+local PACE_PERIOD = 30
+function callbacks.onSimulationFrame()
+    if not diag.pace then return simulationFrame() end
+    diag.pace('begin', 2)
+    simulationFrame()
+    diag.pace('end', 2)
+    if state and state.sharing then
+        local now = API.getRealTime()
+        if not state.paceAt then
+            state.paceAt = now + PACE_PERIOD
+            diag.pace('report')  -- starts the first window here (the mission load's frames left out)
+        elseif now >= state.paceAt then
+            state.paceAt = now + PACE_PERIOD
+            local r = diag.pace('report')
+            if r then diag.log('FRAMEPACE ' .. r) end
+        end
     end
 end
 

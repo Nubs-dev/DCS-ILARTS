@@ -21,6 +21,10 @@ shader or sound mods, or tools that hook into DCS's graphics such as ReShade, VR
 DCS or another mod misbehaves with ILARTS installed, disable your other mods to find the conflict, then
 report it with the log.
 
+AIRCRAFT MODULES: DCS ILARTS has only been tested alongside the DCS F/A-18C Hornet. If you fly another
+module and something doesn't work, report it in the #ilarts-issues forum on Discord:
+https://discord.gg/qsjedwKHNr
+
 
 INSTALL
 -------

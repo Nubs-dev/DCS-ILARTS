@@ -43,7 +43,7 @@ include_directories(${CMAKE_BINARY_DIR}/generated)
 
 add_library(ILARTS SHARED src/common.cpp src/diagnostic.cpp src/engine.cpp src/capture.cpp src/share.cpp src/render_callback.cpp src/mfd.cpp src/lso_camera.cpp src/plat_ui.cpp src/clouds_probe.cpp src/plat_origin.cpp src/origin_split.cpp src/own_canopy.cpp src/night_sky.cpp src/rain.cpp src/map_objects.cpp
     src/ship_trace.cpp src/memscan.cpp src/hullscan.cpp src/hull_refresh.cpp src/plat_cam.cpp src/compat.cpp
-    src/extra_cams.cpp src/bench.cpp src/probe.cpp src/ILARTS.rc)
+    src/extra_cams.cpp src/bench.cpp src/frame_pace.cpp src/probe.cpp src/ILARTS.rc)
 target_compile_features(ILARTS PRIVATE cxx_std_17)
 target_compile_definitions(ILARTS PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ILARTS PRIVATE /W4 /permissive- /EHsc /Zi)
@@ -101,6 +101,12 @@ add_executable(night_sky_test tools/night_sky_test.cpp src/night_sky.cpp)
 target_compile_features(night_sky_test PRIVATE cxx_std_17)
 target_compile_definitions(night_sky_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX NIGHT_SKY_TEST)
 target_compile_options(night_sky_test PRIVATE /W4 /permissive- /EHsc)
+
+# Offline test of the frame pacing report (FRAMEPACE lines; never deployed).
+add_executable(frame_pace_test tools/frame_pace_test.cpp src/frame_pace.cpp)
+target_compile_features(frame_pace_test PRIVATE cxx_std_17)
+target_compile_definitions(frame_pace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(frame_pace_test PRIVATE /W4 /permissive- /EHsc)
 
 # Offline test of the rain / snow wrapper (cameraVel per ILARTS view) and its patch (no DCS code runs; never deployed).
 add_executable(rain_test tools/rain_test.cpp src/rain.cpp src/night_sky.cpp)

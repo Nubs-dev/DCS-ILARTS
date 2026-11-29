@@ -1,12 +1,15 @@
 // Phase 5 producer: per-frame GPU copy of DCS render targets into shareable D3D11 textures.
 //
 // Per target:
-//   * a texture on DCS's device with the source's size/format, created with
-//     D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX and published
-//     under a named NT handle (consumers open it by name; no handle duplication needed)
-//   * every frame, ON THE DCS RENDER THREAD (EndFrame renderer callback, render_callback.h):
-//     keyed mutex AcquireSync(0, timeout 0) -> CopyResource -> ReleaseSync(0).
-//     A busy mutex means a consumer is mid-copy: the frame is skipped, DCS never waits.
+//   * a ring of lsoshare::kRing textures on DCS's device with the source's size/format, created with
+//     D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED and published under named NT handles
+//     (handleName + "_r0" ..; consumers open them by name; no handle duplication needed)
+//   * every frame, ON THE DCS RENDER THREAD (EndFrame renderer callback, render_callback.h): the copies whose
+//     event query has finished are published (share_ring.h: ready, newest), then the source is copied into a
+//     free buffer of the ring and an event query is ended behind it. No buffer free (the GPU or the viewer
+//     still has them all): the frame is skipped. Nothing here waits: up to v9 a keyed mutex was used, and its
+//     AcquireSync (timeout 0) still waited for the viewer's queued GPU copy - 20-45 ms render-thread stalls
+//     about once a second (2026-11-28 FRAMEPACE log, docs/FINDINGS.md).
 //   * once a second: isRenderTargetExists (no dcs.log noise when absent) and, when present,
 //     re-open the source to detect recreation (pointer or description change -> new generation).
 //
@@ -20,9 +23,11 @@
 #include "common.h"
 #include "compat.h"
 #include "engine.h"
+#include "frame_pace.h"
 #include "mfd.h"
 #include "render_callback.h"
 #include "share_protocol.h"
+#include "share_ring.h"
 
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
@@ -41,9 +46,13 @@ constexpr ULONGLONG kRevalidateMs = 1000;
 struct Target {
     std::string name;
     ID3D11Texture2D* src = nullptr;  // our COM reference to DCS's texture
-    ID3D11Texture2D* shared = nullptr;
-    IDXGIKeyedMutex* mutex = nullptr;
-    HANDLE handle = nullptr;
+    ID3D11Texture2D* shared[lsoshare::kRing] = {};  // the ring (shared[0] set = the ring exists)
+    HANDLE handle[lsoshare::kRing] = {};
+    ID3D11Query* done[lsoshare::kRing] = {};          // event query behind each buffer's last copy
+    unsigned long long issued[lsoshare::kRing] = {};  // copy number of each buffer's copy in flight (0 = none)
+    LONG64 issuedQpc[lsoshare::kRing] = {};
+    ULONGLONG readingSince[lsoshare::kRing] = {};     // when the viewer was first seen holding it (0 = not)
+    unsigned long long issueSeq = 0;
     D3D11_TEXTURE2D_DESC desc{};
     LONG generation = 0;
     unsigned long long copies = 0, skipped = 0, failures = 0;
@@ -72,15 +81,20 @@ void SafeRelease(T*& p) {
 }
 
 void ReleaseShared(Target& t) {
-    SafeRelease(t.mutex);
-    SafeRelease(t.shared);
-    if (t.handle) {
-        CloseHandle(t.handle);
-        t.handle = nullptr;
+    for (int k = 0; k < lsoshare::kRing; ++k) {
+        SafeRelease(t.done[k]);
+        SafeRelease(t.shared[k]);
+        if (t.handle[k]) {
+            CloseHandle(t.handle[k]);
+            t.handle[k] = nullptr;
+        }
+        t.issued[k] = 0;
+        t.readingSince[k] = 0;
     }
 }
 
 lsoshare::TargetSlot& Slot(const Target& t) { return g.header->targets[t.slot]; }
+lsoshare::Header::TargetRing& Ring(const Target& t) { return g.header->rings[t.slot]; }
 
 void PublishInactive(Target& t) {
     if (g.header && t.slot >= 0) Slot(t).active = 0;
@@ -96,34 +110,39 @@ bool CreateShared(Target& t, const D3D11_TEXTURE2D_DESC& srcDesc) {
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     d.CPUAccessFlags = 0;
-    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-    HRESULT hr = g.dev->CreateTexture2D(&d, nullptr, &t.shared);
-    if (FAILED(hr)) {
-        Log("SHARE %s CreateTexture2D(shared %ux%u fmt=%d) failed hr=0x%08lX", t.name.c_str(), d.Width, d.Height,
-            static_cast<int>(d.Format), static_cast<unsigned long>(hr));
-        return false;
-    }
-    hr = t.shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&t.mutex));
-    IDXGIResource1* res1 = nullptr;
-    if (SUCCEEDED(hr)) hr = t.shared->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&res1));
+    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;  // no keyed mutex (share_ring.h)
     ++t.generation;
     wchar_t handleName[96];
     swprintf_s(handleName, L"Local\\DCS_LSO_%S_%lu_%ld", t.name.c_str(), GetCurrentProcessId(), t.generation);
-    if (SUCCEEDED(hr)) {
-        hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, handleName,
-                                      &t.handle);
-    }
-    SafeRelease(res1);
-    if (FAILED(hr)) {
-        Log("SHARE %s keyed mutex / CreateSharedHandle failed hr=0x%08lX", t.name.c_str(), static_cast<unsigned long>(hr));
-        ReleaseShared(t);
-        return false;
-    }
-    t.desc = srcDesc;
-
     lsoshare::TargetSlot& s = Slot(t);
     s.active = 0;
     MemoryBarrier();
+    for (int k = 0; k < lsoshare::kRing; ++k) {
+        HRESULT hr = g.dev->CreateTexture2D(&d, nullptr, &t.shared[k]);
+        if (FAILED(hr)) {
+            Log("SHARE %s CreateTexture2D(shared %ux%u fmt=%d) failed hr=0x%08lX", t.name.c_str(), d.Width, d.Height,
+                static_cast<int>(d.Format), static_cast<unsigned long>(hr));
+            ReleaseShared(t);
+            return false;
+        }
+        IDXGIResource1* res1 = nullptr;
+        hr = t.shared[k]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&res1));
+        wchar_t name[104];
+        swprintf_s(name, L"%s_r%d", handleName, k);
+        if (SUCCEEDED(hr)) {
+            hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, name, &t.handle[k]);
+        }
+        SafeRelease(res1);
+        const D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        if (SUCCEEDED(hr)) hr = g.dev->CreateQuery(&qd, &t.done[k]);
+        if (FAILED(hr)) {
+            Log("SHARE %s CreateSharedHandle / CreateQuery failed hr=0x%08lX", t.name.c_str(), static_cast<unsigned long>(hr));
+            ReleaseShared(t);
+            return false;
+        }
+    }
+    t.desc = srcDesc;
+    lsoshare::RingReset(Ring(t));
     strncpy_s(s.name, t.name.c_str(), _TRUNCATE);
     wcsncpy_s(s.handleName, handleName, _TRUNCATE);
     s.width = d.Width;
@@ -163,7 +182,7 @@ void Revalidate(Target& t) {
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
     bool sameTex = tex == t.src;
-    bool sameDesc = t.shared && d.Width == t.desc.Width && d.Height == t.desc.Height && d.Format == t.desc.Format;
+    bool sameDesc = t.shared[0] && d.Width == t.desc.Width && d.Height == t.desc.Height && d.Format == t.desc.Format;
     SafeRelease(t.src);
     t.src = tex;
     if (!sameTex) Log("SHARE %s source texture %p (%ux%u fmt=%d samples=%u)", t.name.c_str(), static_cast<void*>(tex),
@@ -184,17 +203,61 @@ void Revalidate(Target& t) {
 }
 
 // SEH around the per-frame D3D calls (objects are validated; this is a last line of defence).
-bool SehCopy(Target& t, DWORD* code, HRESULT* acquire) {
+// Copies into ring buffer k and ends its event query behind the copy.
+bool SehCopy(Target& t, int k, DWORD* code) {
     __try {
-        *acquire = t.mutex->AcquireSync(0, 0);
-        if (*acquire != S_OK) return false;  // WAIT_TIMEOUT: consumer is copying; skip this frame
         // Source has 1 mip / 1 slice (checked); CopySubresourceRegion tolerates a mip-count mismatch.
-        g.ctx->CopySubresourceRegion(t.shared, 0, 0, 0, 0, t.src, 0, nullptr);
-        t.mutex->ReleaseSync(0);
+        g.ctx->CopySubresourceRegion(t.shared[k], 0, 0, 0, 0, t.src, 0, nullptr);
+        g.ctx->End(t.done[k]);
         return true;
     } __except (*code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// 1 = the query behind buffer k's copy has finished, 0 = not yet, -1 = exception. Never flushes or waits.
+int SehDone(Target& t, int k, DWORD* code) {
+    __try {
+        return g.ctx->GetData(t.done[k], nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK ? 1 : 0;
+    } __except (*code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// The copies that have finished on the GPU, oldest first: each becomes the newest picture. And a buffer the
+// viewer has held for over 2 s (it closed or hung mid-copy) is taken back. False = exception (engine disabled).
+bool Finish(Target& t, ULONGLONG now) {
+    lsoshare::Header::TargetRing& r = Ring(t);
+    for (;;) {
+        int oldest = -1;
+        for (int k = 0; k < lsoshare::kRing; ++k)
+            if (t.issued[k] && (oldest < 0 || t.issued[k] < t.issued[oldest])) oldest = k;
+        if (oldest < 0) break;
+        DWORD code = 0;
+        const int d = SehDone(t, oldest, &code);
+        if (d < 0) {
+            DisableEngine("shared copy query", code);
+            return false;
+        }
+        if (!d) break;  // the later ones were queued after it
+        t.issued[oldest] = 0;
+        lsoshare::RingPublish(r, oldest);
+        ++t.copies;
+        Slot(t).lastCopyQpc = t.issuedQpc[oldest];
+        InterlockedIncrement64(&Slot(t).frameCounter);
+    }
+    for (int k = 0; k < lsoshare::kRing; ++k) {
+        if (r.state[k] != lsoshare::kBufReading) {
+            t.readingSince[k] = 0;
+        } else if (!t.readingSince[k]) {
+            t.readingSince[k] = now;
+        } else if (now - t.readingSince[k] > 2000) {
+            lsoshare::RingReclaim(r, k);
+            t.readingSince[k] = 0;
+            Log("SHARE %s ring buffer %d held by the viewer for over 2 s: taken back", t.name.c_str(), k);
+        }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- render-thread work
@@ -454,6 +517,10 @@ void RenderFrame(int ev) {
         return;
     }
     InterlockedIncrement64(&g_frameCount);
+    struct PaceScope {
+        PaceScope() { PaceBegin(kPaceRender); }
+        ~PaceScope() { PaceEnd(kPaceRender); }
+    } pace;
     MfdOnRenderThread();  // pending viewport resolution requests (own lock, never blocks)
     if (!TryAcquireSRWLockExclusive(&g_lock)) return;
     if (g.running && !EngineDisabled()) ExperimentOnEvent(6);
@@ -482,35 +549,38 @@ void RenderFrame(int ev) {
             Log("SHARE first frame on render thread %lu", g.thread);
         }
         const ULONGLONG now = GetTickCount64();
+        bool rechecking = false;  // FRAMEPACE: this frame's once-a-second checks
         for (auto& t : g.targets) {
             if (now >= t.nextCheck) {
                 t.nextCheck = now + kRevalidateMs;
+                if (!rechecking) PaceBegin(kPaceRecheck);
+                rechecking = true;
                 Revalidate(t);
                 if (EngineDisabled()) break;
             }
-            if (!t.src || !t.shared) continue;
+            if (!t.src || !t.shared[0]) continue;
+            if (!Finish(t, now)) break;
+            const int k = lsoshare::RingClaim(Ring(t));
+            if (k < 0) {
+                ++t.skipped;  // every buffer still being copied (GPU behind) or held by the viewer
+                continue;
+            }
             DWORD code = 0;
-            HRESULT acquire = S_OK;
-            if (SehCopy(t, &code, &acquire)) {
-                ++t.copies;
-                LARGE_INTEGER q;
-                QueryPerformanceCounter(&q);
-                Slot(t).lastCopyQpc = q.QuadPart;
-                InterlockedIncrement64(&Slot(t).frameCounter);
-            } else if (code) {
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            if (!SehCopy(t, k, &code)) {
                 DisableEngine("shared copy", code);
                 break;
-            } else {
-                ++t.skipped;
-                if (acquire != static_cast<HRESULT>(WAIT_TIMEOUT) && t.skipped < 5) {
-                    Log("SHARE %s AcquireSync returned 0x%08lX", t.name.c_str(), static_cast<unsigned long>(acquire));
-                }
             }
+            t.issued[k] = ++t.issueSeq;
+            t.issuedQpc[k] = q.QuadPart;
         }
         if (!EngineDisabled()) ExperimentOnEndFrame();  // after captures and copies
         const ULONGLONG tick = GetTickCount64();
         if (!g_probes.empty() && tick >= g_probeAt && !EngineDisabled()) {
             g_probeAt = tick + 1000;
+            if (!rechecking) PaceBegin(kPaceRecheck);
+            rechecking = true;
             for (auto& p : g_probes) {
                 DWORD code = 0;
                 const int r = SehIsRtExists(g.renderer, p.name.c_str(), &code);
@@ -521,6 +591,7 @@ void RenderFrame(int ev) {
                 p.exists = r;
             }
         }
+        if (rechecking) PaceEnd(kPaceRecheck);
     }
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -624,7 +695,7 @@ std::string ShareStart(const std::vector<std::string>& names) {
     if (!RendererDevice(g.renderer, &g.dev, &g.ctx)) return "renderer device/context unavailable";
     if (names.empty() || names.size() > static_cast<size_t>(lsoshare::kMaxTargets)) return "need 1.." + std::to_string(lsoshare::kMaxTargets) + " target names";
 
-    // Keyed-mutex shared NT handles need ID3D11Device1 (D3D11.1). QueryInterface is thread-safe.
+    // Shared NT handles need ID3D11Device1 (D3D11.1). QueryInterface is thread-safe.
     ID3D11Device1* dev1 = nullptr;
     if (FAILED(g.dev->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&dev1)))) {
         return "DCS device does not support ID3D11Device1 (needed for NT-handle sharing)";

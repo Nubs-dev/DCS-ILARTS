@@ -31,6 +31,8 @@ Read `Mods\tech\ILARTS\README.txt` for the full reference.
 
 **Not tested with other mods:** ILARTS has not been tested for compatibility with any other mod (aircraft, terrain, shader or sound mods, ReShade, VR toolkits, overlays). If something misbehaves, disable your other mods to find the conflict, then report it with the log.
 
+**Tested with the F/A-18C Hornet only:** ILARTS has only been tested alongside the DCS F/A-18C Hornet. If you fly another module and something doesn't work, report it in the #ilarts-issues forum on [Discord](https://discord.gg/qsjedwKHNr).
+
 Downloads, source and problem reports: [GitHub](https://github.com/Nubs-dev/DCS-ILARTS). You can also report bugs in the #ilarts-issues forum on [Discord](https://discord.gg/qsjedwKHNr). Videos: [YouTube](https://www.youtube.com/@Nubs-dev). Free. Want to say thanks? Consider a donation to the [Pilot Mental Health Campaign](https://www.pmhc.org/).
 
 *Independent community mod. Eagle Dynamics does not make, support or endorse it.*
