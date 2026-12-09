@@ -94,7 +94,8 @@ void TestTable() {
     }
     CHECK(NewestBuild() == &b[n - 1]);
     CHECK(&ActiveBuild() == NewestBuild());
-    CHECK(SupportedBuilds().find("2.9.31.29434") != std::string::npos && SupportedBuilds().find("2.9.32.30490") != std::string::npos);
+    CHECK(SupportedBuilds().find("2.9.31.29434") != std::string::npos && SupportedBuilds().find("2.9.32.30490") != std::string::npos &&
+          SupportedBuilds().find("2.9.33.31054") != std::string::npos);
     CHECK(FindBuild("2.9.30.0") == nullptr);
     CHECK(At("Visualizer.dll", 0x1912C1) == "Visualizer+0x1912C1" && At("", 0x10) == "+0x10");
 }

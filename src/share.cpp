@@ -860,6 +860,8 @@ void ShareSetSymbology(const char* text) {
         else if (k == "st_acBA") str(h->station.acBA, sizeof(h->station.acBA));
         else if (k == "st_htr") h->station.htrFt = static_cast<float>(atof(v.c_str()));
         else if (k == "st_htd") h->station.htdFt = static_cast<float>(atof(v.c_str()));
+        else if (k == "wires_valid") h->wires.valid = static_cast<uint32_t>(atoi(v.c_str()));   // v12
+        else if (k == "wires_lit") h->wires.lit = static_cast<uint32_t>(atoi(v.c_str())) & 0xF;
         else if (k == "own_aircraft") h->ownAircraft = static_cast<uint32_t>(atoi(v.c_str()));  // v8: 1 in an aircraft, 2 none
         else if (k == "pass_epoch") h->passEpoch = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 10));
         else if (k == "mission_name") {  // UTF-8: cut at a character boundary
@@ -1080,6 +1082,19 @@ void ShareSetCameraPose(int i, const char* name, const double* pos, const double
     MemoryBarrier();
     d.valid = 1;
     InterlockedIncrement(&d.seq);
+}
+
+// v11: what camera i does in the overhead break (ExtraCamsBreak). A new flight acquired: seq + 1 after the rest.
+void ShareSetCameraFollow(int i, int state, const char* who, bool acquired) {
+    lsoshare::Header* h = g.header;
+    if (!h || i < 0 || i >= lsoshare::kMaxCameras) return;
+    auto& f = h->follow[i];
+    strncpy_s(f.who, who ? who : "", _TRUNCATE);
+    f.state = state;
+    if (acquired) {
+        MemoryBarrier();
+        InterlockedIncrement(&f.seq);
+    }
 }
 
 void ShareSetMishap(const char* text) {

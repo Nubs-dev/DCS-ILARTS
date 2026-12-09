@@ -218,7 +218,7 @@ const SettingDef kSettings[] = {
     {L"Installation", L"update", L"check", L"Check for updates", L"bool", L"1", 0, 0, 0, L"", L"", L"Once a day, from the DCS ILARTS releases on GitHub. A new version shows in the title bar", false},
     {L"Installation", L"install", L"repair", L"Check and repair", L"action", L"", 0, 0, 0, L"", L"", L"After a DCS update or if something stopped working: restores the hook and permissions, and checks the DCS version", false},
     {L"Installation", L"install", L"permissions", L"DCS permissions", L"action", L"", 0, 0, 0, L"", L"", L"The two lines in Saved Games\\DCS\\Config\\autoexec.cfg the hook needs (single player, hosting). REMOVE before you uninstall with OMM or OvGME", false},
-    {L"Installation", L"install", L"logs", L"Logs", L"action", L"", 0, 0, 0, L"", L"", L"ILARTS.log, in %LOCALAPPDATA%\\ILARTS", false},
+    {L"Installation", L"install", L"logs", L"Logs", L"action", L"", 0, 0, 0, L"", L"", L"ILARTS <date> <time>.log, one per DCS session, in %LOCALAPPDATA%\\ILARTS", false},
     {L"Experimental", L"experimental", L"flir", L"FLIR view", L"bool", L"0", 0, 0, 0, L"", L"",
      L"A FLIR key on each camera's PTZ panel: DCS's infrared picture for that camera. Experimental, and costly: a camera in FLIR can cut DCS's frame rate considerably", false},
     {L"Developer", L"developer", L"tuning", L"Camera tuning", L"bool", L"0", 0, 0, 0, L"", L"",
@@ -1489,6 +1489,9 @@ void ConsoleMonitor(Json& s, int src, bool program) {
     s.flag(L"burnIns", camFeed && !replay);  // the PLAT, the station screens and recordings carry their own
     s.flag(L"replay", replay);
     if (camFeed) s.str(L"burnName", SourceTag(src));
+    // the ISLAND camera: the PLAT carrier's arresting wires as burned-in text (bit i = wire i + 1 out of the ready
+    // position; recordings draw the same: WireOvlDraw)
+    if (camFeed && !replay && WireOvlWanted(v)) s.num(L"wires", static_cast<double>(app.header->wires.lit & 0xF));
     s.flag(L"rec", valid && RecArmed(src));
     // a deck position: all the deck positions (the view selector) and which one this is
     if (camFeed && CameraViewCount(src - kFeeds) > 0) {
@@ -2038,7 +2041,8 @@ void ConsoleCommand(const std::wstring& j) {
         const float x = static_cast<float>(n);
         if (k == L"str") {
             g_cctv.strength = std::clamp(x / 100.0f, 0.0f, 2.0f);
-            Changed();
+            SaveSoon(0);  // saved once the knob rests (SaveTick): not on every mouse move
+            ConsolePush();
             return;
         }
         const int src = ConsoleMonSource(j);
@@ -2048,7 +2052,8 @@ void ConsoleCommand(const std::wstring& j) {
         else if (k == L"bri") t.brightness = std::clamp(x, -0.5f, 0.5f);
         else if (k == L"con") t.contrast = std::clamp(x, 0.25f, 16.0f);
         else if (k == L"gam") t.gamma = std::clamp(x, 0.3f, 4.0f);
-        GroupChanged(GroupOf(src));
+        SaveSoon(GroupOf(src));  // saved once the knob rests (SaveTick): not on every mouse move
+        ConsolePush();
     } else if (cmd == L"preset" && JsonNum(j, L"index", &n)) {
         double save = 0;
         JsonNum(j, L"save", &save);

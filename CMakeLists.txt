@@ -43,7 +43,7 @@ include_directories(${CMAKE_BINARY_DIR}/generated)
 
 add_library(ILARTS SHARED src/common.cpp src/diagnostic.cpp src/engine.cpp src/capture.cpp src/share.cpp src/render_callback.cpp src/mfd.cpp src/lso_camera.cpp src/plat_ui.cpp src/clouds_probe.cpp src/plat_origin.cpp src/origin_split.cpp src/own_canopy.cpp src/night_sky.cpp src/rain.cpp src/map_objects.cpp
     src/ship_trace.cpp src/memscan.cpp src/hullscan.cpp src/hull_refresh.cpp src/plat_cam.cpp src/compat.cpp src/dcs_build.cpp
-    src/extra_cams.cpp src/bench.cpp src/frame_pace.cpp src/probe.cpp src/ILARTS.rc)
+    src/extra_cams.cpp src/bench.cpp src/frame_pace.cpp src/arresting_wires.cpp src/probe.cpp src/ILARTS.rc)
 target_compile_features(ILARTS PRIVATE cxx_std_17)
 target_compile_definitions(ILARTS PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ILARTS PRIVATE /W4 /permissive- /EHsc /Zi)
@@ -103,11 +103,36 @@ target_compile_definitions(night_sky_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AN
 target_compile_options(night_sky_test PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(night_sky_test PRIVATE version)
 
+# Offline test of the session log files (names, pruning, rotation; never deployed).
+add_executable(log_test tools/log_test.cpp src/common.cpp)
+target_compile_features(log_test PRIVATE cxx_std_17)
+target_compile_definitions(log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(log_test PRIVATE /W4 /permissive- /EHsc)
+target_link_libraries(log_test PRIVATE version)
+
 # Offline test of the frame pacing report (FRAMEPACE lines; never deployed).
 add_executable(frame_pace_test tools/frame_pace_test.cpp src/frame_pace.cpp)
 target_compile_features(frame_pace_test PRIVATE cxx_std_17)
 target_compile_definitions(frame_pace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(frame_pace_test PRIVATE /W4 /permissive- /EHsc)
+
+# Offline test of the overhead break tracking (simulated Case I flights past the island camera; never deployed).
+add_executable(break_track_test tools/break_track_test.cpp)
+target_compile_features(break_track_test PRIVATE cxx_std_17)
+target_compile_definitions(break_track_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(break_track_test PRIVATE /W4 /permissive- /EHsc)
+
+# Offline test of the arresting wire state (which wire is out of the ready position; never deployed).
+add_executable(wires_test tools/wires_test.cpp src/arresting_wires.cpp)
+target_compile_features(wires_test PRIVATE cxx_std_17)
+target_compile_definitions(wires_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(wires_test PRIVATE /W4 /permissive- /EHsc)
+
+# Offline test of hook sections in DCS's own Lua (hook_test <DCS folder> <hook> tools/hook_*_test.lua; never deployed).
+add_executable(hook_test tools/hook_test.cpp)
+target_compile_features(hook_test PRIVATE cxx_std_17)
+target_compile_definitions(hook_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(hook_test PRIVATE /W4 /permissive- /EHsc)
 
 # Offline test of the rain / snow wrapper (cameraVel per ILARTS view) and its patch (no DCS code runs; never deployed).
 add_executable(rain_test tools/rain_test.cpp src/rain.cpp src/night_sky.cpp src/dcs_build.cpp)
@@ -117,7 +142,7 @@ target_compile_options(rain_test PRIVATE /W4 /permissive- /EHsc)
 target_link_libraries(rain_test PRIVATE version)
 
 # Offline test of the own-canopy wrappers and patches (no DCS code runs; never deployed).
-add_executable(own_canopy_test tools/own_canopy_test.cpp src/own_canopy.cpp src/dcs_build.cpp)
+add_executable(own_canopy_test tools/own_canopy_test.cpp src/own_canopy.cpp src/arresting_wires.cpp src/dcs_build.cpp)
 target_compile_features(own_canopy_test PRIVATE cxx_std_17)
 target_compile_definitions(own_canopy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX OWN_CANOPY_TEST)
 target_compile_options(own_canopy_test PRIVATE /W4 /permissive- /EHsc)

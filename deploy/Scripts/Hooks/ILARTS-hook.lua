@@ -18,7 +18,7 @@
 --                                queue one capture of each (performed on the render thread once the
 --                                target exists; results in diagnostic.log and captures\)
 --   every 30 s                 : log sharing counters
--- Output: %LOCALAPPDATA%\ILARTS\ILARTS.log, captures\
+-- Output: %LOCALAPPDATA%\ILARTS\ILARTS <date> <time>.log (one per DCS session), captures\
 -- Remove this file to disable completely.
 
 -- hdrBufferMFD32: DCS's scene-linear HDR PLAT camera image before symbology and camera look;
@@ -151,7 +151,7 @@ local KEEP_PLAT = true
 -- the symbology the first time the LSO view opens. At mission start the hook switches to the LSO view
 -- (DCS command iCommandViewLndgOfficer, LAlt+F9), waits until the camera exists, then switches back to
 -- the cockpit (iCommandViewCockpit, F1) if you have an aircraft. You see the LSO view for about a second.
--- Values from Input.dll's command table (same values in 2.9.25.21123, 2.9.31.29434 and 2.9.32.30490), which stores value + 1 (iCommandNull is 1 there,
+-- Values from Input.dll's command table (same values in 2.9.25.21123, 2.9.31.29434, 2.9.32.30490 and 2.9.33.31054), which stores value + 1 (iCommandNull is 1 there,
 -- 0 in DCS): 132 - 1 / 8 - 1. (Sending 132 / 8 gave the Air Boss / external F2 view, 2026-11-09.)
 local AUTO_LSO_VIEW = true
 
@@ -356,6 +356,9 @@ local FEED_PERIOD = 0.1
 -- trks = the followed ones ("name|al|lat|ht|air|relspeed|range|closure" or
 -- "name|gone"), marks = LSO grades since the last call ("unit|comment") and mishaps = crashes / ejections
 -- near the carrier since the last call ("kind|who|unit"), both from EVENT_INSTALL's handler.
+-- brk (only with brkR > 0: a camera follows the overhead break) = airborne airplanes within brkR horizontally and
+-- 1500 m up, and those on deck within 800 m that move or are in the landing area ("name|al|lat|ht|air|relspeed|shown
+-- name|true airspeed|track minus the ship's heading (deg)": src/break_track.h).
 local FEED_QUERY = [==[
 local ok, res = pcall(function()
   local G = _G
@@ -410,7 +413,7 @@ local ok, res = pcall(function()
   local function inLanding(al, lat, ht) return al > la0 and al < la1 and math.abs(lat) < lw and ht < 12 and ht > -15 end
   local foul
   local best, bestAbs
-  local approach, near = {}, {}
+  local approach, near, brk = {}, {}, {}
   for side = 0, 2 do
     for _, cat in ipairs({Group.Category.AIRPLANE, Group.Category.HELICOPTER}) do
       for _, gr in ipairs(coalition.getGroups(side, cat) or {}) do
@@ -434,10 +437,24 @@ local ok, res = pcall(function()
                   enc(u:getTypeName()), enc(okp and pn or ''), enc(okc and cs or ''), enc(gr:getName()), okn and tonumber(num) or 0)
               end
             end
-            if cat == Group.Category.AIRPLANE and math.abs(al) < 800 and math.abs(lat) < 800 and ht < 300 and ht > -15 then
+            local inNear = math.abs(al) < 800 and math.abs(lat) < 800 and ht < 300 and ht > -15
+            if cat == Group.Category.AIRPLANE and inNear then
               local v = u:getVelocity()
               near[#near + 1] = string.format('%s|%.1f|%.1f|%.1f|%d|%.2f', enc(u:getName()), al, lat, ht, air and 1 or 0,
                 math.sqrt((v.x - sv.x) ^ 2 + (v.z - sv.z) ^ 2))
+            end
+            if brkR > 0 and cat == Group.Category.AIRPLANE then
+              local v = u:getVelocity()
+              local rs = math.sqrt((v.x - sv.x) ^ 2 + (v.z - sv.z) ^ 2)
+              if (air and (p.x - cx) ^ 2 + (p.z - cz) ^ 2 < brkR ^ 2 and ht < 1500) or
+                 (not air and inNear and (rs > 0.5 or inLanding(al, lat, ht))) then
+                local okp, pn = pcall(u.getPlayerName, u)
+                local aw = atmosphere.getWind(p)
+                local tas = math.sqrt((v.x - aw.x) ^ 2 + (v.y - aw.y) ^ 2 + (v.z - aw.z) ^ 2)
+                local dh = (math.deg(math.atan2(v.z, v.x) - h) + 540) % 360 - 180
+                brk[#brk + 1] = string.format('%s|%.1f|%.1f|%.1f|%d|%.2f|%s|%.1f|%.1f', enc(u:getName()), al, lat, ht, air and 1 or 0, rs,
+                  enc((okp and pn and pn ~= '' and pn) or u:getName()), tas, dh)
+              end
             end
             if cat == Group.Category.AIRPLANE then
               local cand = onDeck
@@ -517,6 +534,7 @@ local ok, res = pcall(function()
   end
   if #approach > 0 then put('cands', table.concat(approach, ';')) end
   if #near > 0 then put('near', table.concat(near, ';')) end
+  if #brk > 0 then put('brk', table.concat(brk, ';')) end
   local mk = G.__ilarts_marks
   if mk and #mk > 0 then
     local t = {}
@@ -590,6 +608,10 @@ local function camPos()
     if x then return tonumber(x), tonumber(y), tonumber(z) end
 end
 
+-- How far out (m) the queries list airplanes for the overhead break (q.brk): only while a camera follows it.
+local BRK_RANGE = 11000
+local function brkRange() return state.cams and state.cams.brkWanted and BRK_RANGE or 0 end
+
 -- Returns a table of the query's values (q.ac set when an aircraft is tracked), or nil, error.
 local function feedQuery()
     local cx, cy, cz = camPos()
@@ -607,9 +629,10 @@ local function feedQuery()
     local mp = isMultiplayer()
     local me = mp and myUnitName() or nil
     local code = string.format('local cx, cy, cz = %.3f, %.3f, %.3f\nlocal doff, la0, la1, lw = %.3f, %.1f, %.1f, %.1f\nlocal keepShip = %s\n' ..
-                               'local startRange, mishapRange = %.0f, %.0f\nlocal trks = {%s}\nlocal me, mp = %s, %s\n',
+                               'local startRange, mishapRange = %.0f, %.0f\nlocal trks = {%s}\nlocal me, mp = %s, %s\nlocal brkR = %.0f\n',
                                cx, cy, cz, f.distOff, f.la0, f.la1, f.lw, state.sel and 'true' or 'false', PASS_START_RANGE,
-                               MISHAP_RANGE, table.concat(names, ','), me and string.format('%q', me) or 'nil', mp and 'true' or 'false') .. FEED_QUERY
+                               MISHAP_RANGE, table.concat(names, ','), me and string.format('%q', me) or 'nil', mp and 'true' or 'false',
+                               brkRange()) .. FEED_QUERY
     local res = tostring(net.dostring_in('server', code))
     if not res:match('^hdg=') then return nil, res end
     local q = {}
@@ -846,6 +869,8 @@ local function feedQueryClient(cx, cy, cz)
     end
     local function inLanding(al, lat, ht) return al > f.la0 and al < f.la1 and math.abs(lat) < f.lw and ht < 12 and ht > -15 end
     local best, bestAbs
+    local brkR, brk = brkRange(), {}
+    local function enc(t) return (tostring(t):gsub('[^%w%-_%.]', function(ch) return string.format('%%%02X', ch:byte()) end)) end
     for id, o in pairs(objs) do
         local lvl1 = o.Type and o.Type.level1
         if lvl1 == 1 and o.Position then   -- air
@@ -874,9 +899,17 @@ local function feedQueryClient(cx, cy, cz)
                         group = tostring(o.GroupName or '') }
                 end
             end
-            if o.Type.level2 == 1 and math.abs(al) < 800 and math.abs(lat) < 800 and ht < 300 and ht > -15 then
+            local inNear = math.abs(al) < 800 and math.abs(lat) < 800 and ht < 300 and ht > -15
+            if o.Type.level2 == 1 and inNear then
                 q.nearList = q.nearList or {}
                 q.nearList[#q.nearList + 1] = { key = key, al = al, lat = lat, ht = ht, air = air and 1 or 0, rs = rs }
+            end
+            if brkR > 0 and o.Type.level2 == 1 and ((air and (p.x - cx) ^ 2 + (p.z - cz) ^ 2 < brkR ^ 2 and ht < 1500) or
+                                                    (not air and inNear and (rs > 0.5 or inLanding(al, lat, ht)))) then
+                local tas = math.sqrt((v.x - w.x) ^ 2 + v.y ^ 2 + (v.z - w.z) ^ 2)  -- the mission's ground wind
+                local dh = (math.deg(math.atan2(v.z, v.x) - h) + 540) % 360 - 180
+                brk[#brk + 1] = string.format('%s|%.1f|%.1f|%.1f|%d|%.2f|%s|%.1f|%.1f', enc(key), al, lat, ht, air and 1 or 0, rs,
+                                              enc(o.UnitName or o.Name), tas, dh)
             end
             if f.trackIds and f.trackIds[key] then
                 -- on deck: at deck height over the deck (the export interface has no in-air flag); 1.5 m
@@ -892,6 +925,7 @@ local function feedQueryClient(cx, cy, cz)
     for key in pairs(f.trackIds or {}) do
         if not q.trkMap[key] then q.trkMap[key] = { gone = true } end
     end
+    if #brk > 0 then q.brk = table.concat(brk, ';') end
     for id, s in pairs(f.seen) do
         if now - s.t > 30 then f.seen[id] = nil end
     end
@@ -1061,7 +1095,133 @@ local function passGrade(now, name, comment)
     end
     diag.log(string.format('PASS grade for %s: "%s" wire "%s"%s (%s)', tostring(name), grade, wire,
                            c and (' -> pass ' .. c.id) or ' - no pass of that aircraft', comment))
-    if c and grade ~= '' then c.grade, c.wire = grade, wire end
+    if c and grade ~= '' then
+        if c.wireDet and wire ~= '' and tonumber(wire) ~= c.wireDet then
+            diag.log(string.format('PASS %d: Supercarrier says wire %s, ILARTS saw wire %d (%s)', c.id, wire, c.wireDet, tostring(c.wireHow)))
+        end
+        c.grade, c.wire = grade, wire ~= '' and wire or c.wire
+    end
+end
+
+-- ---- Arresting wires ---------------------------------------------------------------------------------
+-- Which wire a trap caught (the file name's "wire N"), and which wires are out of the ready position (the viewer's
+-- WIRES panel). From the carrier's own wire geometry (draw arguments 141..144 of the Nimitz class, read by the DLL
+-- whenever it parses the PLAT's carrier for ILARTS's views: src/arresting_wires.h): DCS hides the wire an aircraft
+-- caught (argument negative or 1.0) while it draws the dynamic wire to the hook, and shows it again once that one is
+-- back at the ready position. Without that (DLL readings older than WIRE_GEAR_STALE_S: the
+-- own-canopy hook off, ...) estimated from where the aircraft comes to a stop, its position along the landing axis
+-- from the PLAT camera: up to WIRE_STOP_AL[1] m wire 1, [2] wire 2, [3] wire 3, beyond wire 4 (the 2026-11-29 traps
+-- Supercarrier graded: wire 1 at -3.3 / -7.1, 2 at 6.5, 3 at 14.4; 2026-12-03 Tacview stops cluster at -4, 6..11,
+-- 19..22, 33); then lit until the aircraft has moved 3 m out of the wires and WIRE_RETRACT_S more.
+-- Supercarrier's grade (WIRE# n, when it grades the pass) wins for the file name.
+local WIRE_STOP_AL = { 1.5, 13, 27 }
+local WIRE_RETRACT_S = 8
+local WIRE_GEAR_STALE_S = 5
+
+local function wireBit(m, i) return math.floor((m or 0) / 2 ^ (i - 1)) % 2 == 1 end
+local function wireFromStop(al)
+    for i, b in ipairs(WIRE_STOP_AL) do
+        if al <= b then return i end
+    end
+    return 4
+end
+local function wireNimitz() return state.sel and tostring(state.sel.type):match('^CVN_7%d$') ~= nil end
+
+local function wireSet(c, w, how)
+    c.wireDet, c.wireHow = w, how
+    if (c.wire or '') == '' then c.wire = tostring(w) end
+    diag.log(string.format('PASS %d wire %d (%s)', c.id, w, how))
+end
+
+-- At a trap's end without the gear readings: follow the aircraft until it stops (passEnd keeps it in trackIds).
+local function wirePendingAdd(now, c)
+    local W = state.wires
+    if not W or W.gear or not wireNimitz() then return false end
+    W.pending[#W.pending + 1] = { c = c, key = c.key, t0 = now, phase = 'roll' }
+    return true
+end
+
+local function wireRelease(key)
+    local P, f = state.passes, state.feed
+    if f and f.trackIds and not (P and P.cur[key]) and not (state.cams and state.cams.trackC and state.cams.trackC.key == key) then
+        f.trackIds[key] = nil
+    end
+end
+
+-- Every feed tick, after passTick.
+local function wiresTick(now, q)
+    local W = state.wires
+    if not W then
+        W = { mask = 0, pending = {} }
+        state.wires = W
+    end
+    if diag.wires and state.sel and state.sel.type ~= W.watch then
+        W.watch = state.sel.type
+        diag.wires('watch', W.watch)
+    end
+    local s = diag.wires and tostring(diag.wires()) or 'none'
+    local m = tonumber(s:match('^(%d+) '))
+    if m then W.gearAt = now end
+    local gear = W.gearAt ~= nil and now - W.gearAt < WIRE_GEAR_STALE_S
+    if gear ~= W.gear then
+        W.gear = gear
+        diag.log('WIRES ' .. (gear and 'from the carrier\'s wire geometry (hidden = caught)' or ('estimated from where each trap stops' ..
+                 (wireNimitz() and '' or ' (not a Nimitz-class carrier: none)'))))
+    end
+    local P = state.passes
+    if gear then
+        m = m or W.mask
+        for i = 1, 4 do
+            if wireBit(m, i) and not wireBit(W.mask, i) and P then
+                -- caught: the pass on deck (touched in the last 6 s), else one that ended in a trap in the last 4 s
+                local best
+                for _, c in pairs(P.cur) do
+                    if c.touched and not c.wireDet and now - (c.touchAt or 0) < 6 then best = c end
+                end
+                for _, c in ipairs(P.ended) do
+                    if not best and c.result == PASS_RESULT.trap and not c.wireDet and now - (c.tEnd or 0) < 4 then best = c end
+                end
+                if best then wireSet(best, i, 'arresting gear') end
+            end
+        end
+        W.mask = m
+        W.pending = {}
+        return
+    end
+    local lit = 0
+    for k = #W.pending, 1, -1 do
+        local e = W.pending[k]
+        local t = q and q.trkMap and q.trkMap[e.key]
+        local present = t and not t.gone and t.al
+        if e.phase == 'roll' then
+            if present and t.air == 0 and (t.rs or 1e9) < 1.5 then
+                e.w, e.al, e.lat, e.phase = wireFromStop(t.al), t.al, t.lat, 'parked'
+                if not e.c.wireDet then wireSet(e.c, e.w, string.format('estimated from where it stopped, %.1f m', t.al)) end
+            elseif not present or now - e.t0 > 12 then
+                e.phase = 'done'
+            end
+        elseif e.phase == 'parked' then
+            if not present or math.abs(t.al - e.al) > 3 or math.abs(t.lat - e.lat) > 3 or now - e.t0 > 120 then
+                e.phase, e.until_ = 'retract', now + WIRE_RETRACT_S
+            end
+        elseif e.phase == 'retract' and now > e.until_ then
+            e.phase = 'done'
+        end
+        if e.phase == 'done' then
+            wireRelease(e.key)
+            table.remove(W.pending, k)
+        elseif e.w then
+            lit = lit + (wireBit(lit, e.w) and 0 or 2 ^ (e.w - 1))
+        end
+    end
+    W.mask = lit
+end
+
+local function wireLines(lines)
+    local W = state.wires
+    local valid = W and (W.gear and 1 or (wireNimitz() and 2)) or 0
+    lines[#lines + 1] = 'wires_valid=' .. valid
+    lines[#lines + 1] = 'wires_lit=' .. (valid > 0 and W.mask or 0)
 end
 
 -- Camera tracking (EXTRA_CAMERAS): the round down is ~146 m aft of the PLAT camera along the landing axis
@@ -1081,8 +1241,13 @@ local CATAPULTS = {
 -- tracking ends CAT_GONE_ALONG m past the stroke's end or 60 m up, or when it leaves the catapult without launching.
 local CAT_ON_ALONG, CAT_ON_CROSS, CAT_GONE_ALONG = { -25, 10 }, 6, 300
 -- The viewer's target for each camera (ptz[i].trackMode): 0 = not set (the camera's own `track`), 1 = none (rest),
--- 2 = the recovery (landing area), 3 = the catapult nearest the camera, 4 = the active catapult, 5..8 = catapult 1..4.
-local TRACK_TARGETS = { [2] = 'landing', [3] = 'nearest', [4] = 'active', [5] = 1, [6] = 2, [7] = 3, [8] = 4 }
+-- 2 = the recovery (landing area), 3 = the catapult nearest the camera, 4 = the active catapult, 5..8 = catapult 1..4,
+-- 9..12 = the overhead break: flight lead, dash 2, section lead, dash 4 (the DLL tracks it: src/break_track.h).
+local TRACK_TARGETS = { [2] = 'landing', [3] = 'nearest', [4] = 'active', [5] = 1, [6] = 2, [7] = 3, [8] = 4,
+                        [9] = 'b1', [10] = 'b2', [11] = 'b3', [12] = 'b4' }
+local TRACK_TARGET_TEXT = { landing = 'the recovery', nearest = 'the catapult nearest it', active = 'the active catapult',
+                            b1 = 'the overhead break (flight lead)', b2 = 'the overhead break (dash 2)',
+                            b3 = 'the overhead break (section lead)', b4 = 'the overhead break (dash 4)' }
 
 local TRACK_RAMP_AL = -146
 local TRACK_CLIMB = 50 * 0.3048
@@ -1101,8 +1266,10 @@ local function passEnd(now, c, result, why)
     P.cool[c.key] = true      -- no new pass for this aircraft until it has left the start window
     table.insert(P.ended, 1, c)
     while #P.ended > PASS_MAX_CONCURRENT do table.remove(P.ended) end
-    -- a camera that follows this aircraft keeps its position coming until the tracking ends (cameraTrack)
-    if state.feed and state.feed.trackIds and not (state.cams and state.cams.trackC == c) then state.feed.trackIds[c.key] = nil end
+    -- a camera that follows this aircraft keeps its position coming until the tracking ends (cameraTrack); so does a
+    -- trap whose wire is estimated from where it stops (wiresTick)
+    local keep = result == 'trap' and wirePendingAdd(now, c)
+    if state.feed and state.feed.trackIds and not keep and not (state.cams and state.cams.trackC == c) then state.feed.trackIds[c.key] = nil end
     diag.log(string.format('PASS %d %s%s: %s %s %s, %.1f s', c.id, result, why and (' (' .. why .. ')') or '', tostring(c.type),
                            c.board ~= '' and c.board or '-', tostring(c.pilot), now - c.t0))
 end
@@ -1276,6 +1443,7 @@ local function publishSymbology(now, q, missionTime)
     lines[#lines + 1] = 'gateDeltaH=-2.826'
     if state.missionName and state.missionName ~= '' then lines[#lines + 1] = 'mission_name=' .. state.missionName end
     passLines(lines)
+    wireLines(lines)
     diag.share_symbology(table.concat(lines, '\n'))
 end
 
@@ -1329,6 +1497,11 @@ local function feedPush(now)
         if not okp and errp ~= f.lastPassErr then
             f.lastPassErr = errp
             diag.log('PASS error: ' .. tostring(errp))
+        end
+        local okw, errw = pcall(wiresTick, now, q)
+        if not okw and errw ~= f.lastWireErr then
+            f.lastWireErr = errw
+            diag.log('WIRES error: ' .. tostring(errw))
         end
     end
     publishSymbology(now, q, t)
@@ -2407,7 +2580,9 @@ function cameraTrack(now, q)
         local c = newcomer()
         if c then
             C.trackC, C.trackSince, C.trackStop = c, now, nil
-            diag.log(string.format('EXTRACAM tracking pass %d (%s) from the round down', c.id, tostring(c.callsign or c.pilot)))
+            diag.log(string.format('EXTRACAM tracking pass %d (%s) from the round down; %s', c.id, tostring(c.callsign or c.pilot),
+                                   C.landingCams and C.landingCams ~= '' and ('cameras following the recovery: ' .. C.landingCams)
+                                   or 'no camera follows the recovery'))
         end
     end
     -- landing-axis frame -> carrier axes: the axis points 9 deg to port of the bow; PLAT camera at (-14, 20.5, -14.8713)
@@ -2472,8 +2647,10 @@ function cameraTrack(now, q)
             active = k
         end
     end
-    -- each camera: what it follows
+    -- each camera: what it follows (logged when that changes: the viewer's AUTO and TARGET keys)
     C.tracking = C.tracking or {}
+    C.follows, C.brk = C.follows or {}, C.brk or {}
+    local landingCams, anyBrk = {}, false
     for i, c in ipairs(C.list) do
         if C.mask % (2 ^ i) >= 2 ^ (i - 1) then
             local mode = 0
@@ -2483,7 +2660,28 @@ function cameraTrack(now, q)
             end
             local target = TRACK_TARGETS[mode]
             if mode == 0 and c.track then target = 'landing' end
-            if c.views and c.views[c.view or 1] and c.views[c.view or 1].hangar then target = nil end  -- a hangar position: never
+            local hangar = c.views and c.views[c.view or 1] and c.views[c.view or 1].hangar
+            if hangar then target = nil end  -- a hangar position: never
+            local text = target and (TRACK_TARGET_TEXT[target] or ('catapult ' .. tostring(target)))
+                         or (hangar and 'nothing (a hangar position)') or (mode == 1 and 'nothing (AUTO off)') or 'nothing'
+            if C.follows[i] ~= text then
+                C.follows[i] = text
+                diag.log(string.format('EXTRACAM %s follows %s', tostring(c.name), text))
+            end
+            if target == 'landing' then landingCams[#landingCams + 1] = tostring(c.name) end
+            -- the overhead break: the DLL aims the camera (ExtraCamsBreak)
+            local bsel = type(target) == 'string' and tonumber(target:match('^b(%d)$'))
+            if bsel then
+                anyBrk = true
+                C.brk[i] = true
+                target = nil
+                if q.brk or C.brkWanted then
+                    diag.extra_cam('break', i - 1, bsel, API.getModelTime(), f.la0, f.la1, f.lw, q.brk or '')
+                end
+            elseif C.brk[i] then
+                C.brk[i] = nil
+                diag.extra_cam('break', i - 1, 0)
+            end
             if target == 'nearest' then
                 local best, bd
                 for k, cat in ipairs(CATAPULTS) do
@@ -2505,8 +2703,13 @@ function cameraTrack(now, q)
                 diag.extra_cam('track', i - 1)
             end
             C.tracking[i] = pos and true or nil
+        elseif C.brk[i] then  -- stopped rendering while it followed the overhead break
+            C.brk[i] = nil
+            diag.extra_cam('break', i - 1, 0)
         end
     end
+    C.landingCams = table.concat(landingCams, ', ')
+    C.brkWanted = anyBrk
 end
 
 -- A camera with views takes its position, look-at point and field of view from the view shown.

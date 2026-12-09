@@ -134,7 +134,8 @@ cbuffer Params : register(b0) {
     float4 rect;    // PLAT rectangle in the station frame (normalised x, y, w, h)
     float4 tint;    // station tint
     float4 dcsAdj;  // in-DCS LSO_PLAT.hlsl settings: stops, gamma, contrast, brightness
-    float4 dcsAdj2; // symbology-keep level, enabled (1 = the hook is installed and LSO_ENABLE 1)
+    float4 dcsAdj2; // symbology-keep level, enabled (1 = the hook is installed and LSO_ENABLE 1), z: 1 = DCS's own
+                    // PLAT text is taken from LSOFRAME (0: the viewer draws the text, texOvl)
     float4 extra;   // x: station drawn by the viewer (texMain = premultiplied layer), y: PLAT overlay in the
                     // station's PLAT rectangle, z: its ink (1 white / 0 black), w: 1 = no LDR picture (an extra
                     // camera that only has its HDR image: exposure from the HDR image alone, no symbology)
@@ -295,7 +296,7 @@ float platValue(float2 uv) {
             cv = 0.5 * cv + 0.25 * (camTap(cuv - dx, 0) + camTap(cuv + dx, 0));
         }
         float dark = 0;
-        float c = noLdr || symOn < 0.5 ? 0 : symCover(lso, predAt(cuv), dark);
+        float c = noLdr || symOn < 0.5 || dcsAdj2.z < 0.5 ? 0 : symCover(lso, predAt(cuv), dark);
         float cam = cctvSignal(levels(cv), uv);
         // black ink: composite black with coverage c over the adjusted camera image (exact for edges);
         // bright ink: keep DCS's own ink colour
@@ -306,13 +307,17 @@ float platValue(float2 uv) {
 }
 
 // PLAT text overlay drawn by the viewer (texOvl: r = ink coverage, g = halo coverage; pad.x = ink 1 white / 0 black).
-// Premultiplied output; the halo is black (DCS's blurColor).
-float4 psOverlay(VSOut i) : SV_Target {
-    float4 o = texOvl.Sample(smp, i.uv);
+// The halo is the other colour: black around white ink at night (DCS's blurColor), light grey around black ink by
+// day (black digits on the dark deck were invisible, 2026-12-03). ovlMix: premultiplied colour (xyz) and alpha (w).
+static const float kHaloOpacity = 0.6;  // a faint outline, not a border
+float4 ovlMix(float2 uv) {
+    float4 o = texOvl.Sample(smp, uv);
     float ink = o.r * symOn;
-    float halo = o.g * symOn;
-    return float4((pad.x * ink).xxx, saturate(ink + halo));
+    float halo = o.g * kHaloOpacity * symOn * (1 - ink);
+    float haloC = pad.x > 0.5 ? 0 : 0.8;
+    return float4((pad.x * ink + haloC * halo).xxx, saturate(ink + halo));
 }
+float4 psOverlay(VSOut i) : SV_Target { return ovlMix(i.uv); }
 
 // Replay frames (already processed) and the REC / REPLAY badges (premultiplied).
 float4 psCopy(VSOut i) : SV_Target { return float4(texMain.Sample(smp, i.uv).rgb, 1); }
@@ -326,9 +331,8 @@ float4 ps(VSOut i) : SV_Target {
         if (all(p >= 0) && all(p < 1)) {
             float v = platValue(p);
             if (extra.y > 0.5) {
-                float4 o = texOvl.Sample(smp, p);
-                float ink = o.r * symOn, halo = o.g * symOn;
-                v = v * (1 - saturate(ink + halo)) + extra.z * ink;
+                float4 o = ovlMix(p);
+                v = v * (1 - o.w) + o.x;
             }
             float3 c = tint.rgb * v;
             if (extra.x > 0.5) c = c * (1 - st.a) + st.rgb;
@@ -591,6 +595,7 @@ struct RecState {
     bool ok = false;  // main engine running
     std::wstring folder, nameFormat;  // folder: the recordings folder (each mission has its own in it: recfiles.inc)
     double preroll = 3.0, postroll = 4.0, replayDefault = 30.0, autoMaxS = 240.0;
+    static constexpr double kBreakMaxS = 480;  // an overhead break's recording (RecStartBreak): acquisition to taxi-out
     bool autoMode = false;
     int autoFilter = 3;  // whose passes automatic mode records: AutoFilter ([video] auto_filter)
     // GPU objects shared by the channels and the replay (recreated after a device loss)
@@ -611,8 +616,14 @@ struct RecState {
         std::vector<std::wstring> paths;  // files being written (the storage limit leaves them alone)
         double start = 0, stopAt = 0;
         std::vector<Channel*> extra;      // channels recording the same thing from their camera
+        int brkCam = -1;                  // the overhead break: the logical camera whose flight this records
+        int brkPhys = -1;                 // its render slot (Header::follow)
+        std::wstring who;                 // the aircraft it followed after the break (the file's name)
     };
     std::vector<Recording> recs;
+    LONG followSeq[lsoshare::kMaxCameras] = {};  // Header::follow[p].seq last seen
+    DWORD followPid = 0;
+    int brkKeys = 0;
     // Finished pass recordings, kept for two minutes: the LSO's grade can arrive after the file was named.
     struct Named {
         uint32_t pass = 0;
@@ -1102,13 +1113,25 @@ bool PresetActive(int i) {
     return true;
 }
 
+// The settings writes below go through IniPut, which skips a value the ini already has from an earlier IniPut: each
+// WritePrivateProfileString rewrites the whole file (~9 ms), and a save wrote 16 of them. Turning a levels knob saved
+// on every mouse move and held the viewer's loop for ~140 ms each time: the feeds fell from 50 to 8 FPS (2026-12-06).
+// The knobs now save once they rest (SaveSoon / SaveTick), and only what changed.
+std::map<std::wstring, std::wstring> g_iniWritten;  // "section|key" -> value, as IniPut last wrote it
+void IniPut(const std::wstring& section, const wchar_t* key, const wchar_t* value) {
+    std::wstring& last = g_iniWritten[section + L'|' + key];
+    if (!last.empty() && last == value) return;
+    last = value;
+    WritePrivateProfileStringW(section.c_str(), key, value, app.iniPath.c_str());
+}
+
 // One settings group's levels to its ini section ([LSOFRAME] / [camera<i>_picture]).
 void SaveGroupSettings(int g, const Settings& set) {
     const std::wstring gs = GroupSection(g);
     auto putg = [&](const wchar_t* key, float v) {
         wchar_t buf[64];
         swprintf_s(buf, L"%.3f", v);
-        WritePrivateProfileStringW(gs.c_str(), key, buf, app.iniPath.c_str());
+        IniPut(gs, key, buf);
     };
     putg(L"brightness", set.brightness);
     putg(L"contrast", set.contrast);
@@ -1122,20 +1145,40 @@ void SaveSettings() {
     auto put = [](const wchar_t* key, float v) {
         wchar_t buf[64];
         swprintf_s(buf, L"%.3f", v);
-        WritePrivateProfileStringW(L"LSOFRAME", key, buf, app.iniPath.c_str());
+        IniPut(L"LSOFRAME", key, buf);
     };
     SaveGroupSettings(g_curGroup, app.set);  // the picture on program: its own section
     put(L"mode", static_cast<float>(app.set.proc));
     put(L"feed", static_cast<float>(std::min(app.selected, kFeeds - 1)));  // a camera feed is not restored
-    WritePrivateProfileStringW(L"video", L"auto", g_rec.autoMode ? L"1" : L"0", app.iniPath.c_str());
-    WritePrivateProfileStringW(L"video", L"composite", g_rec.composite ? L"1" : L"0", app.iniPath.c_str());
-    WritePrivateProfileStringW(L"video", L"auto_filter", kAutoFilterKey[g_rec.autoFilter], app.iniPath.c_str());
+    IniPut(L"video", L"auto", g_rec.autoMode ? L"1" : L"0");
+    IniPut(L"video", L"composite", g_rec.composite ? L"1" : L"0");
+    IniPut(L"video", L"auto_filter", kAutoFilterKey[g_rec.autoFilter]);
     wchar_t st[32];
     swprintf_s(st, L"%.2f", g_cctv.strength);
-    WritePrivateProfileStringW(L"cctv", L"on", g_cctv.on ? L"1" : L"0", app.iniPath.c_str());
-    WritePrivateProfileStringW(L"cctv", L"strength", st, app.iniPath.c_str());
-    WritePrivateProfileStringW(L"cctv", L"recordings_only", g_cctv.recOnly ? L"1" : L"0", app.iniPath.c_str());
-    WritePrivateProfileStringW(L"blackbox", L"on", g_bb.on ? L"1" : L"0", app.iniPath.c_str());
+    IniPut(L"cctv", L"on", g_cctv.on ? L"1" : L"0");
+    IniPut(L"cctv", L"strength", st);
+    IniPut(L"cctv", L"recordings_only", g_cctv.recOnly ? L"1" : L"0");
+    IniPut(L"blackbox", L"on", g_bb.on ? L"1" : L"0");
+}
+
+// A knob being turned: its group saved once the knob has rested for kSaveRestMs (and at exit), not on every step.
+constexpr ULONGLONG kSaveRestMs = 600;
+ULONGLONG g_saveDue = 0;   // 0: nothing waiting
+uint32_t g_saveGroups = 0; // bit g: settings group g waits to be saved
+void SaveSoon(int group) {
+    g_saveGroups |= 1u << group;
+    g_saveDue = GetTickCount64() + kSaveRestMs;
+}
+void SaveFlush() {
+    if (!g_saveDue) return;
+    g_saveDue = 0;
+    for (int g = 0; g < kAnalyses; ++g)
+        if ((g_saveGroups >> g) & 1) SaveGroupSettings(g, SetFor(g));
+    g_saveGroups = 0;
+    SaveSettings();
+}
+void SaveTick(ULONGLONG now) {
+    if (g_saveDue && now >= g_saveDue) SaveFlush();
 }
 
 // ---------------------------------------------------------------- device
@@ -1154,6 +1197,7 @@ void CloseTargets() {
 }
 
 void OverlayRelease();
+void WireOvlRelease();
 void StationRelease();
 void RecRelease();
 
@@ -1164,6 +1208,7 @@ void CloseDevice() {
         a.histK.release();
     }
     OverlayRelease();
+    WireOvlRelease();
     StationRelease();
     RecRelease();
     ConsoleDropSwap();
@@ -1361,12 +1406,14 @@ void CameraAskView(int p, int k) {
 
 // What each camera follows automatically, and whether that is armed (AUTO) - per camera as a source
 // ([cameras] track_<source> = target, auto_<source> = 0 / 1). Targets (PtzControl::trackMode): 2 the recovery
-// (landing area), 3 the catapult nearest the camera, 4 the active catapult, 5..8 catapult 1..4. Defaults: the island
-// camera follows the recovery; a deck camera the catapult nearest it, not armed. A hangar position is never armed
-// (whatever the file says).
-constexpr int kTrackFirst = 2, kTrackLast = 8;
+// (landing area), 3 the catapult nearest the camera, 4 the active catapult, 5..8 catapult 1..4, 9..12 the overhead
+// break: the flight lead, dash 2, section lead or dash 4 of a flight joining at the initial (src/break_track.h).
+// Defaults: the island camera follows the recovery; a deck camera the catapult nearest it, not armed. A hangar
+// position is never armed (whatever the file says).
+constexpr int kTrackFirst = 2, kTrackLast = 12;
 const wchar_t* TrackTargetName(int t) {
-    static const wchar_t* k[] = {L"", L"", L"RECOVERY", L"NEAREST CAT", L"ACTIVE CAT", L"CAT 1", L"CAT 2", L"CAT 3", L"CAT 4"};
+    static const wchar_t* k[] = {L"", L"", L"RECOVERY", L"NEAREST CAT", L"ACTIVE CAT", L"CAT 1", L"CAT 2", L"CAT 3", L"CAT 4",
+                                 L"BREAK LEAD", L"BREAK DASH 2", L"BREAK SEC LEAD", L"BREAK DASH 4"};
     return t >= kTrackFirst && t <= kTrackLast ? k[t] : L"";
 }
 struct CamTrack {
@@ -1887,9 +1934,18 @@ void ReadDcsAdjustment() {
     app.dcsAdjOn = on;
 }
 
-// The PLAT text goes into the viewer's station screen when DCS has no overlay of its own.
+// The viewer draws the PLAT text itself (from the hook's values, Header::sym) when DCS has no overlay of its own, and
+// always in the pipeline picture: that is rebuilt from the HDR image, which has no text, and DCS's text taken back out
+// of LSOFRAME was lost wherever it is as dark as the deck behind it (black day digits, 2026-12-03 flight night), and
+// stood still when DCS stopped updating its overlay. Off / Levels show LSOFRAME itself, DCS's text in it.
+bool ViewerText(const ViewState& v) {
+    if (!HeaderValid() || !app.set.symbology || !app.header->sym.valid) return false;
+    return v.proc == Proc::Pipeline || !app.header->sym.dcsOverlay;
+}
+
+// The PLAT text goes into the PLAT rectangle of a station screen: the viewer's own screen, or DCS's in the pipeline.
 bool StationOverlay(const ViewState& v) {
-    return v.synth && HeaderValid() && app.set.symbology && app.header->sym.valid && !app.header->sym.dcsOverlay;
+    return (v.synth || (v.view == 2 && v.proc == Proc::Pipeline)) && ViewerText(v);
 }
 
 // pixelH: height in pixels the picture is drawn at (the CCTV look's scan lines follow it); 0 = not drawing.
@@ -1911,7 +1967,7 @@ void WriteParams(const ViewState& v, float pixelH = 0, bool recording = false) {
              {kRectX / kStationW, kRectY / kStationH, kRectW / kStationW, kRectH / kStationH},
              {kTintR, kTintG, kTintB, 1},
              {app.dcsAdj[0], app.dcsAdj[1], app.dcsAdj[2], app.dcsAdj[3]},
-             {app.dcsKeep, app.dcsAdjOn ? 1.0f : 0.0f, 0, 0},
+             {app.dcsKeep, app.dcsAdjOn ? 1.0f : 0.0f, ViewerText(v) ? 0.0f : 1.0f, 0},
              {v.synth ? 1.0f : 0.0f, StationOverlay(v) ? 1.0f : 0.0f, HeaderValid() && app.header->sym.night ? 1.0f : 0.0f,
               v.noLdr ? 1.0f : 0.0f},
              {cctv ? g_cctv.strength : 0.0f, frame, camH, g_antialias ? 1.0f : 0.0f},
@@ -2266,20 +2322,25 @@ bool OverlayEnsure() {
     return true;
 }
 
-// One text field (PLATCameraUI.dlg Static: left aligned, 5 px inset, clipped to its box). Red = ink;
-// at night a 2 px black blur around it (green = halo coverage).
-void OverlayText(const char* text, int x, int y, int w, int h, bool night) {
+// The halo's coverage (green): the pixel next to the ink, and the one beyond it. With ovlMix's kHaloOpacity it is a
+// faint outline rather than a border (the real PLAT has none; 2026-12-06: the solid 2 px one looked too stark).
+constexpr int kOvlHaloInner = 200, kOvlHaloOuter = 70;
+
+// One text field (PLATCameraUI.dlg Static: left aligned, 5 px inset, clipped to its box). Red = ink; green = a 2 px
+// fading halo around it (black at night, as DCS's blur; light by day, so that black digits show on the dark deck: ovlMix).
+void OverlayText(const char* text, int x, int y, int w, int h) {
     wchar_t t[32];
     int n = 0;
     for (; text[n] && n < 31; ++n) t[n] = static_cast<wchar_t>(static_cast<unsigned char>(text[n]));
     t[n] = 0;
     if (!n) return;
     const UINT fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-    if (night) {
-        SetTextColor(g_ovl.dc, RGB(0, 255, 0));
+    for (int ring = 0; ring < 2; ++ring) {  // the halo fades out: the outer pixel faint, the inner one stronger
+        SetTextColor(g_ovl.dc, RGB(0, ring ? kOvlHaloInner : kOvlHaloOuter, 0));
         for (int dy = -2; dy <= 2; ++dy)
             for (int dx = -2; dx <= 2; ++dx) {
-                if (dx * dx + dy * dy > 5 || (!dx && !dy)) continue;
+                const int d2 = dx * dx + dy * dy;
+                if (!d2 || d2 > (ring ? 2 : 5)) continue;
                 RECT r{x + 5 + dx, y + dy, x + w + dx, y + h + dy};
                 DrawTextW(g_ovl.dc, t, n, &r, fmt);
             }
@@ -2292,20 +2353,19 @@ void OverlayText(const char* text, int x, int y, int w, int h, bool night) {
 void OverlayRedraw(const lsoshare::Header::Symbology& y) {
     memset(g_ovl.bits, 0, static_cast<size_t>(kOvlW) * kOvlH * 4);
     HGDIOBJ oldFont = SelectObject(g_ovl.dc, g_ovl.font);
-    const bool night = y.night != 0;
     // setPLATCameraBounds(0, 0, 1174, 828)
     const int w = kOvlW, h = kOvlH, symbol = 57;
     const int col0 = w / 2 - 440, col1 = w / 2 + 3 * symbol;
     const int row0 = 10, row1 = row0 + 70, row3 = h - 136;
-    OverlayText(y.date, col0, row0, 400, 79, night);
-    OverlayText(y.time, col0, row1, 400, 90, night);
-    OverlayText(y.speed, col0, row3, 256, 90, night);
-    if (y.statusVisible) OverlayText(y.status, col1, row0, 90, 90, night);
-    OverlayText(y.carrierId, col1 + 3 * symbol, row0, 100, 90, night);
-    OverlayText(y.deckWind, col1 + 72, row1, 100, 90, night);
-    if (y.waveoff) OverlayText("W", col0 + 5 * symbol, row3, 100, 90, night);
-    OverlayText(y.distance, w / 2, row3, 256, 90, night);
-    OverlayText(y.sink, col1 + 3 * symbol, row3, 256, 90, night);
+    OverlayText(y.date, col0, row0, 400, 79);
+    OverlayText(y.time, col0, row1, 400, 90);
+    OverlayText(y.speed, col0, row3, 256, 90);
+    if (y.statusVisible) OverlayText(y.status, col1, row0, 90, 90);
+    OverlayText(y.carrierId, col1 + 3 * symbol, row0, 100, 90);
+    OverlayText(y.deckWind, col1 + 72, row1, 100, 90);
+    if (y.waveoff) OverlayText("W", col0 + 5 * symbol, row3, 100, 90);
+    OverlayText(y.distance, w / 2, row3, 256, 90);
+    OverlayText(y.sink, col1 + 3 * symbol, row3, 256, 90);
     SelectObject(g_ovl.dc, oldFont);
     // adjustGate(fov, distance, optimal_glissade_delta_h): the crosshair with its gap
     const double pi = 3.14159265358979323846;
@@ -2317,27 +2377,30 @@ void OverlayRedraw(const lsoshare::Header::Symbology& y) {
     const double dPix = h * (y.gateDeltaH / dist) / (2 * tanHalfV);
     const double hGate = wGate * h / w, centre = h / 2.0 - dPix;
     const int sz = 4;
-    HBRUSH ink = CreateSolidBrush(RGB(255, 0, 0));
-    auto box = [&](double x0, double y0, double bw, double bh) {
-        RECT r{static_cast<LONG>(std::lround(x0)), static_cast<LONG>(std::lround(y0)), static_cast<LONG>(std::lround(x0 + bw)),
-               static_cast<LONG>(std::lround(y0 + bh))};
-        FillRect(g_ovl.dc, &r, ink);
+    HBRUSH ink = CreateSolidBrush(RGB(255, 0, 0)), haloOuter = CreateSolidBrush(RGB(0, kOvlHaloOuter, 0)),
+           haloInner = CreateSolidBrush(RGB(0, kOvlHaloInner, 0));
+    auto box = [&](double x0, double y0, double bw, double bh, HBRUSH b, int grow) {
+        RECT r{static_cast<LONG>(std::lround(x0)) - grow, static_cast<LONG>(std::lround(y0)) - grow,
+               static_cast<LONG>(std::lround(x0 + bw)) + grow, static_cast<LONG>(std::lround(y0 + bh)) + grow};
+        FillRect(g_ovl.dc, &r, b);
     };
-    box(0, centre - sz / 2.0, w / 2.0 - wGate / 2, sz);
-    box(w / 2.0 + wGate / 2, centre - sz / 2.0, w / 2.0 - wGate / 2, sz);
-    box(w / 2.0 - sz / 2.0, 0, sz, centre - hGate / 2);
-    box(w / 2.0 - sz / 2.0, centre + hGate / 2, sz, h - centre - hGate / 2);
+    for (int pass = 0; pass < 3; ++pass) {  // the halo (2 px around the lines, fading) under all of them, then the lines
+        HBRUSH b = pass == 2 ? ink : pass ? haloInner : haloOuter;
+        const int grow = 2 - pass;
+        box(0, centre - sz / 2.0, w / 2.0 - wGate / 2, sz, b, grow);
+        box(w / 2.0 + wGate / 2, centre - sz / 2.0, w / 2.0 - wGate / 2, sz, b, grow);
+        box(w / 2.0 - sz / 2.0, 0, sz, centre - hGate / 2, b, grow);
+        box(w / 2.0 - sz / 2.0, centre + hGate / 2, sz, h - centre - hGate / 2, b, grow);
+    }
     DeleteObject(ink);
+    DeleteObject(haloOuter);
+    DeleteObject(haloInner);
     GdiFlush();
     app.ctx->UpdateSubresource(g_ovl.tex, 0, nullptr, g_ovl.bits, kOvlW * 4, 0);
 }
 
 // True when the viewer should draw the overlay on the PLAT feed now.
-bool OverlayWanted(const ViewState& v) {
-    if (v.view != 1 || v.cam || !HeaderValid() || !app.set.symbology) return false;
-    const auto& y = app.header->sym;
-    return y.valid && !y.dcsOverlay;
-}
+bool OverlayWanted(const ViewState& v) { return v.view == 1 && !v.cam && ViewerText(v); }
 
 bool OverlayPrepare() {
     OverlayFont();
@@ -2364,6 +2427,234 @@ void OverlayDraw() {
     ID3D11ShaderResourceView* none = nullptr;
     app.ctx->PSSetShaderResources(3, 1, &none);
     app.ctx->OMSetBlendState(nullptr, bf, 0xFFFFFFFF);
+}
+
+// ---- the arresting wires on the ISLAND camera's picture (Header::wires, v12) in recordings, stills and streams:
+// "WIRE 1" .. "WIRE 4" on the right edge, vertically centred (the corners hold the time, ship, name and REC), sized and styled like the monitors' burned-in
+// text (white, a soft dark shadow), a flashing dot left of a wire that is out of the ready position. The window shows
+// the same as burned-in text of the monitor (the console's "wires", 15 px like the time and the ship), so DrawFeed
+// draws this only into recorded pictures. Rendered by GDI at the pixel size used (one texture per picture height),
+// uploaded premultiplied.
+struct WireOvl {
+    struct Size {
+        int pictureH = 0, w = 0, h = 0;
+        unsigned key = ~0u;
+        ULONGLONG used = 0;
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+    } sizes[4];
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    void* bits = nullptr;
+    int bw = 0, bh = 0;  // the DIB's size
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11BlendState* blend = nullptr;
+    bool failed = false;
+} g_wov;
+
+void WireOvlRelease() {
+    for (auto& z : g_wov.sizes) {
+        SafeRelease(z.srv);
+        SafeRelease(z.tex);
+        z = WireOvl::Size{};
+    }
+    SafeRelease(g_wov.ps);
+    SafeRelease(g_wov.blend);
+    g_wov.failed = false;
+}
+
+// Wire lines for a picture h pixels high, in proportion to the monitors' burned-in text (15 px text on 20 px lines,
+// 14 px from the right, on a monitor about 560 px high).
+struct WireLayout {
+    int font, line, margin, blur;
+    explicit WireLayout(int h)
+        : font(std::max(8, static_cast<int>(std::lround(h * 15.0 / 560)))),
+          line(std::max(10, static_cast<int>(std::lround(h * 20.0 / 560)))),
+          margin(std::max(3, static_cast<int>(std::lround(h * 14.0 / 560)))),
+          blur(std::max(1, static_cast<int>(std::lround(h * 2.0 / 560)))) {}
+};
+
+bool WireOvlEnsure() {
+    if (g_wov.ps) return true;
+    if (g_wov.failed || !app.dev) return false;
+    ID3DBlob* b = nullptr;
+    bool ok = SUCCEEDED(Compile("psBadge", "ps_5_0", &b)) &&
+              SUCCEEDED(app.dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_wov.ps));
+    SafeRelease(b);
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ok = ok && SUCCEEDED(app.dev->CreateBlendState(&bd, &g_wov.blend));
+    if (!ok) {
+        WireOvlRelease();
+        g_wov.failed = true;
+    }
+    return ok;
+}
+
+// Draws the four lines (the dot where key's bits 0..3 are set) for a picture pictureH high into z.
+bool WireOvlRender(WireOvl::Size& z, int pictureH, unsigned key) {
+    const WireLayout L(pictureH);
+    HFONT font = CreateFontW(-L.font, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, FIXED_PITCH, L"Consolas");  // the burned-in text's fallback face
+    if (!font) return false;
+    if (!g_wov.dc) {
+        g_wov.dc = CreateCompatibleDC(nullptr);
+        if (!g_wov.dc) {
+            DeleteObject(font);
+            return false;
+        }
+        SetBkMode(g_wov.dc, TRANSPARENT);
+    }
+    HGDIOBJ oldFont = SelectObject(g_wov.dc, font);
+    SetTextCharacterExtra(g_wov.dc, static_cast<int>(std::lround(L.font * 0.06)));  // letter-spacing .06em
+    SIZE ext{}, cell{};
+    GetTextExtentPoint32W(g_wov.dc, L"WIRE 4", 6, &ext);
+    GetTextExtentPoint32W(g_wov.dc, L"  ", 2, &cell);  // the dot's column: "● " in a monospaced face
+    const int pad = 2 * L.blur + 1;  // room for the shadow
+    const int w = cell.cx + ext.cx + 2 * pad, h = 4 * L.line + 2 * pad;
+    if (w > g_wov.bw || h > g_wov.bh) {  // a larger DIB
+        if (g_wov.bmp) {
+            SelectObject(g_wov.dc, g_wov.oldBmp);
+            DeleteObject(g_wov.bmp);
+            g_wov.bmp = nullptr;
+        }
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = std::max(w, g_wov.bw);
+        bi.bmiHeader.biHeight = -std::max(h, g_wov.bh);
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_wov.bmp = CreateDIBSection(g_wov.dc, &bi, DIB_RGB_COLORS, &g_wov.bits, nullptr, 0);
+        if (!g_wov.bmp || !g_wov.bits) {
+            g_wov.bmp = nullptr;
+            g_wov.bw = g_wov.bh = 0;
+            SelectObject(g_wov.dc, oldFont);
+            DeleteObject(font);
+            return false;
+        }
+        g_wov.oldBmp = SelectObject(g_wov.dc, g_wov.bmp);
+        g_wov.bw = std::max(w, g_wov.bw);
+        g_wov.bh = std::max(h, g_wov.bh);
+    }
+    auto* px = static_cast<uint8_t*>(g_wov.bits);
+    memset(px, 0, static_cast<size_t>(g_wov.bw) * g_wov.bh * 4);
+    SetTextColor(g_wov.dc, RGB(255, 0, 0));
+    for (int k = 0; k < 4; ++k) {
+        const wchar_t t[] = {L'W', L'I', L'R', L'E', L' ', static_cast<wchar_t>(L'1' + k), 0};
+        const int y0 = pad + k * L.line, y1 = y0 + L.line;
+        RECT r{pad + cell.cx, y0, w, y1};
+        DrawTextW(g_wov.dc, t, 6, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if ((key >> k) & 1) {
+            RECT d{pad, y0, pad + cell.cx / 2, y1};  // the dot in the first character cell
+            DrawTextW(g_wov.dc, L"\x25CF", 1, &d, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        }
+    }
+    SetTextCharacterExtra(g_wov.dc, 0);
+    SelectObject(g_wov.dc, oldFont);
+    DeleteObject(font);
+    GdiFlush();
+    // the shadow (text-shadow: 0 0 1..3 px #000): the ink blurred twice (box, radius blur), strengthened
+    std::vector<float> ink(static_cast<size_t>(w) * h), tmp(ink.size()), sh(ink.size());
+    for (int yy = 0; yy < h; ++yy)
+        for (int xx = 0; xx < w; ++xx) ink[static_cast<size_t>(yy) * w + xx] = px[(static_cast<size_t>(yy) * g_wov.bw + xx) * 4 + 2] / 255.0f;
+    auto box = [&](const std::vector<float>& in, std::vector<float>& out, int dx, int dy) {
+        const int r = L.blur;
+        for (int yy = 0; yy < h; ++yy)
+            for (int xx = 0; xx < w; ++xx) {
+                float sum = 0;
+                for (int i = -r; i <= r; ++i) {
+                    const int x = xx + i * dx, y = yy + i * dy;
+                    if (x >= 0 && x < w && y >= 0 && y < h) sum += in[static_cast<size_t>(y) * w + x];
+                }
+                out[static_cast<size_t>(yy) * w + xx] = sum / (2 * r + 1);
+            }
+    };
+    box(ink, tmp, 1, 0);
+    box(tmp, sh, 0, 1);
+    box(sh, tmp, 1, 0);
+    box(tmp, sh, 0, 1);
+    std::vector<uint8_t> out(ink.size() * 4);
+    for (size_t i = 0; i < ink.size(); ++i) {
+        const float c = ink[i] * (0xF2 / 255.0f), halo = std::min(1.0f, sh[i] * 2.5f) * 0.9f;
+        const float a = ink[i] + (1 - ink[i]) * halo;
+        out[i * 4 + 0] = out[i * 4 + 1] = out[i * 4 + 2] = static_cast<uint8_t>(std::lround(255 * c));
+        out[i * 4 + 3] = static_cast<uint8_t>(std::lround(255 * a));
+    }
+    if (!z.tex || z.w != w || z.h != h) {
+        SafeRelease(z.srv);
+        SafeRelease(z.tex);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(w);
+        td.Height = static_cast<UINT>(h);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(app.dev->CreateTexture2D(&td, nullptr, &z.tex)) || FAILED(app.dev->CreateShaderResourceView(z.tex, nullptr, &z.srv))) {
+            SafeRelease(z.tex);
+            z = WireOvl::Size{};
+            return false;
+        }
+    }
+    app.ctx->UpdateSubresource(z.tex, 0, nullptr, out.data(), static_cast<UINT>(w) * 4, 0);
+    z.pictureH = pictureH;
+    z.w = w;
+    z.h = h;
+    z.key = key;
+    return true;
+}
+
+// True when picture v is the ISLAND camera and the hook knows the PLAT carrier's wires.
+bool WireOvlWanted(const ViewState& v) {
+    if (!HeaderValid() || !app.header->wires.valid || v.cam <= 0) return false;
+    return _stricmp(PhysName(v.cam - 1).c_str(), "ISLAND") == 0;
+}
+
+// The wire lines over the recorded picture at vp (DrawFeed, after the picture).
+void WireOvlDraw(const D3D11_VIEWPORT& vp) {
+    if (vp.Height < 40 || !WireOvlEnsure()) return;
+    const int ph = static_cast<int>(std::lround(vp.Height));
+    const ULONGLONG now = GetTickCount64();
+    const unsigned lit = app.header->wires.lit & 0xF;
+    const unsigned key = (now / 500) % 2 == 0 ? lit : 0;  // the dots flash once a second
+    WireOvl::Size* z = nullptr;
+    for (auto& c : g_wov.sizes)
+        if (c.tex && c.pictureH == ph) z = &c;
+    if (!z) {  // the least recently used slot
+        z = &g_wov.sizes[0];
+        for (auto& c : g_wov.sizes)
+            if (c.used < z->used) z = &c;
+        z->key = ~0u;
+    }
+    if ((z->key != key || z->pictureH != ph) && !WireOvlRender(*z, ph, key)) return;
+    z->used = now;
+    const WireLayout L(ph);
+    const int pad = 2 * L.blur + 1;
+    const D3D11_VIEWPORT wv{std::floor(vp.TopLeftX + vp.Width - L.margin - z->w + pad + std::lround(L.font * 0.06)), std::floor(vp.TopLeftY + (vp.Height - z->h) / 2),
+                            static_cast<float>(z->w), static_cast<float>(z->h), 0, 1};
+    const float bf[4] = {0, 0, 0, 0};
+    app.ctx->RSSetViewports(1, &wv);
+    app.ctx->OMSetBlendState(g_wov.blend, bf, 0xFFFFFFFF);
+    app.ctx->VSSetShader(app.vs, nullptr, 0);
+    app.ctx->PSSetShader(g_wov.ps, nullptr, 0);
+    app.ctx->PSSetShaderResources(0, 1, &z->srv);
+    app.ctx->PSSetSamplers(0, 1, &app.sampler);
+    app.ctx->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    app.ctx->PSSetShaderResources(0, 1, &none);
+    app.ctx->OMSetBlendState(nullptr, bf, 0xFFFFFFFF);
+    app.ctx->RSSetViewports(1, &vp);
 }
 
 // ---------------------------------------------------------------- carrier choice (written to the producer)
@@ -2448,6 +2739,7 @@ void DrawFeed(const ViewState& v, ID3D11RenderTargetView* rtv, const D3D11_VIEWP
     ID3D11ShaderResourceView* none = nullptr;
     app.ctx->PSSetShaderResources(3, 1, &none);
     if (OverlayWanted(v)) OverlayDraw();
+    if (recording && WireOvlWanted(v)) WireOvlDraw(vp);  // the window: the monitor's burned-in text
 }
 
 // An iw x ih picture centred in a cw x ch area, aspect kept.
@@ -3023,7 +3315,8 @@ LRESULT FrameHitTest(POINT screen) {
 // ---------------------------------------------------------------- actions (shared by keys and the console)
 
 void Changed() {
-    SaveSettings();
+    if (g_saveDue) SaveFlush();  // a knob's pending save too
+    else SaveSettings();
     ConsolePush();
 }
 
@@ -3226,9 +3519,18 @@ std::vector<Channel*> TakeChannels() {
     return out;
 }
 
-// Starts r on every channel TakeChannels gives.
-void RecBegin(RecState::Recording& r) {
+// A camera that records the overhead break (RecStartBreak) keeps that one file: a pass's recording leaves its channel out.
+bool BreakHolds(const Channel* c) {
+    if (c == &g_rec.comp) return false;
+    for (const auto& r : g_rec.recs)
+        if (r.brkCam >= 0 && std::find(r.extra.begin(), r.extra.end(), c) != r.extra.end()) return true;
+    return false;
+}
+
+// Starts r on every channel TakeChannels gives (only: on that one alone, if it is among them).
+void RecBegin(RecState::Recording& r, Channel* only = nullptr) {
     for (Channel* c : TakeChannels()) {
+        if (only ? c != only : !r.manual && BreakHolds(c)) continue;
         if (r.folder.empty()) r.folder = SessionFolder();
         const std::wstring path = UniqueVideoPath(r.base + L" " + c->suffix, r.folder);
         if (r.path.empty()) r.path = path;
@@ -3406,16 +3708,68 @@ void RecStartPass(const RecState::PassInfo& p) {
     ++g_autoStarts;
 }
 
+// The overhead break (Header::follow, v11): camera i has acquired a flight at the initial. With its REC switch on, in
+// automatic mode, it records from now (with the pre-roll) until it has followed the aircraft out of the landing area:
+// one file, "Break <date> <time> <aircraft> <CAMERA>". (Composite mode: the composite picture.)
+void RecStartBreak(int i, int phys) {
+    if (!g_rec.ok || BenchActive()) return;
+    Channel* only = nullptr;
+    if (!g_rec.composite) {
+        for (auto& c : g_rec.extra)
+            if (c->source == kFeeds + i) only = c.get();
+        if (!only) return;
+    }
+    RecState::Recording r;
+    r.key = 1000000 + ++g_rec.brkKeys;
+    r.brkCam = i;
+    r.brkPhys = phys;
+    r.stamp = Stamp();
+    r.base = L"Break " + r.stamp;
+    r.start = video::Now() - g_rec.preroll;
+    RecBegin(r, only);
+    if (r.extra.empty()) return;
+    g_rec.recs.push_back(r);
+    StorageRequest();
+    ++g_autoStarts;
+}
+
+// Each loop: the cameras following the overhead break. A new flight acquired (seq) starts a recording; the end of the
+// tracking (state 0) stops it after the post-roll.
+void BreakTick(double now) {
+    if (!HeaderValid()) return;
+    if (app.header->producerPid != g_rec.followPid) {  // another DCS: nothing seen yet
+        g_rec.followPid = app.header->producerPid;
+        for (int p = 0; p < lsoshare::kMaxCameras; ++p) g_rec.followSeq[p] = app.header->follow[p].seq;
+    }
+    for (int p = 0; p < lsoshare::kMaxCameras; ++p) {
+        const auto& f = app.header->follow[p];
+        const LONG seq = f.seq;
+        const int state = f.state;
+        char who[sizeof(f.who) + 1] = {};
+        memcpy(who, const_cast<const char*>(f.who), sizeof(f.who));
+        for (auto& r : g_rec.recs) {
+            if (r.brkPhys != p || r.stopAt > 0) continue;
+            if (who[0]) r.who = Utf8W(who);
+            if (state == 0 || seq != g_rec.followSeq[p]) r.stopAt = now + g_rec.postroll;
+        }
+        if (seq == g_rec.followSeq[p]) continue;
+        const bool fresh = seq > g_rec.followSeq[p];  // lower: a new mission cleared the block
+        g_rec.followSeq[p] = seq;
+        if (!fresh || state == 0 || !g_rec.autoMode) continue;
+        for (int i = 0; i < CameraCount(); ++i)
+            if (((g_cam.want >> i) & 1) && PhysOf(i) == p && RecArmed(kFeeds + i)) RecStartBreak(i, p);
+    }
+}
+
 // A pass recording's file name, from [video] filename. Tokens: {date} {time} {callsign} {case} {grade}
 // {result} {wire} {board} {type} {pilot} {carrier} {pass}. {grade} is the LSO's grade (with the wire) when
-// DCS gave one, else the result (TRAP, BOLTER, WAVE-OFF). An unknown case leaves "Case {case}" out.
+// DCS gave one, else the result (TRAP, BOLTER, WAVE-OFF); a trap adds the wire the hook saw caught ("TRAP wire 3").
+// An unknown case leaves "Case {case}" out.
 std::wstring PassFileName(const std::wstring& stamp, const RecState::PassInfo* p, bool ended) {
     const std::wstring result = ResultName(ended && p ? p->result : 0);
     std::wstring grade = result;
-    if (p && !p->grade.empty()) {
-        grade = Utf8W(p->grade);
-        if (!p->wire.empty()) grade += L" wire " + Utf8W(p->wire);
-    }
+    if (p && !p->grade.empty()) grade = Utf8W(p->grade);
+    if (p && !p->wire.empty() && (!p->grade.empty() || (ended && p->result == 1))) grade += L" wire " + Utf8W(p->wire);
     std::wstring callsign = p ? Utf8W(!p->callsign.empty() ? p->callsign : p->pilot) : std::wstring();
     if (callsign.empty()) callsign = L"pass";
     const int cs = p ? p->caseNo : 0;
@@ -3450,7 +3804,9 @@ void RecStopAt(size_t i) {
     g_rec.recs.erase(g_rec.recs.begin() + static_cast<std::ptrdiff_t>(i));
     std::wstring base;
     bool drop = false;
-    if (!r.manual) {
+    if (r.brkCam >= 0) {
+        base = L"Break " + r.stamp + (r.who.empty() ? L"" : L" " + r.who);
+    } else if (!r.manual) {
         const RecState::PassInfo* p = FindPass(r.pass);
         const bool ended = p && !p->active && p->result != 0;
         if (ended && p->result == 5) {
@@ -3466,7 +3822,7 @@ void RecStopAt(size_t i) {
         return UniqueVideoPath(suffix.empty() ? base : base + L" " + suffix, r.folder);
     };
     for (Channel* c : r.extra) c->eng.endRecording(r.key, final(c->suffix));
-    if (!r.manual && !drop) {
+    if (!r.manual && !drop && r.brkCam < 0) {
         RecState::Named n;
         n.pass = r.pass;
         n.stamp = r.stamp;
@@ -3987,6 +4343,7 @@ void RecTick() {
     TuneTick(now);   // tuning.inc: the camera tuning panel's file
     CarrierTick();
     SessionTick();  // before the passes: a new mission's first pass goes into its folder
+    BreakTick(now);
     StorageTick();
     if (HeaderValid()) {
         const DWORD pid = app.header->producerPid;
@@ -4087,7 +4444,7 @@ void RecTick() {
     }
     for (size_t i = g_rec.recs.size(); i-- > 0;) {
         const auto& r = g_rec.recs[i];
-        if (!r.manual && ((r.stopAt > 0 && now >= r.stopAt) || now - r.start > g_rec.autoMaxS)) RecStopAt(i);
+        if (!r.manual && ((r.stopAt > 0 && now >= r.stopAt) || now - r.start > (r.brkCam >= 0 ? RecState::kBreakMaxS : g_rec.autoMaxS))) RecStopAt(i);
     }
     // a grade that arrived after the file was named: rename the pass's files
     for (size_t i = 0; i < g_rec.named.size();) {
@@ -4227,9 +4584,13 @@ bool TestTick() {
     if (now >= nextAnalysis) {
         nextAnalysis = now + g_test.analysisS;
         const Analysis& a = app.an[0];
-        wchar_t b[160];
-        swprintf_s(b, L"analysis PLAT k %.1f target %.1f measured %d levels %.3f..%.3f target %.3f..%.3f", a.kDcs, a.kTarget,
-                   a.haveK ? 1 : 0, a.autoBlack, a.autoWhite, a.targetBlack, a.targetWhite);
+        static int lastPresented = 0;  // frames drawn with a picture since the last line (the loop's rate)
+        const Target* lf = FindTarget("LSOFRAME");
+        wchar_t b[200];
+        swprintf_s(b, L"analysis PLAT k %.1f target %.1f measured %d levels %.3f..%.3f target %.3f..%.3f fps %.0f drawn %d", a.kDcs, a.kTarget,
+                   a.haveK ? 1 : 0, a.autoBlack, a.autoWhite, a.targetBlack, a.targetWhite, lf ? lf->fps : 0.0f,
+                   app.presentedWithImage - lastPresented);
+        lastPresented = app.presentedWithImage;
         TestLog(b);
     }
     while (g_test.keyAt < g_test.keys.size() && now - g_test.start >= g_test.keys[g_test.keyAt].first) {
@@ -4320,7 +4681,8 @@ void StepAdjust(Adjust a, int dir) {
         case ADJ_CONTRAST: app.set.contrast = std::clamp(app.set.contrast * (dir > 0 ? 1.1f : 1 / 1.1f), 0.25f, 16.0f); break;
         case ADJ_GAMMA: app.set.gamma = std::clamp(app.set.gamma + dir * 0.1f, 0.3f, 4.0f); break;
     }
-    Changed();
+    SaveSoon(g_curGroup);  // a held key repeats: saved once it is let go (SaveTick)
+    ConsolePush();
 }
 
 // Ctrl / Shift held: the thread's key state, or the keyboard's (keys that went to the console's WebView).
@@ -4771,6 +5133,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             continue;
         }
         ULONGLONG now = GetTickCount64();
+        SaveTick(now);
         if (!app.header && now - lastMapTry > 1000) {
             lastMapTry = now;
             app.mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, lsoshare::kMappingName);
@@ -4807,6 +5170,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
         if (!app.swap) MsgWaitForMultipleObjects(0, nullptr, FALSE, 15, QS_ALLINPUT);  // the page stays responsive
     }
+    SaveFlush();  // a knob turned just before closing
     ConsoleShutdown();
     UpdateShutdown();
     if (BenchActive()) BenchFinish(L"ILARTS was closed", false);  // what was measured, and the hook told

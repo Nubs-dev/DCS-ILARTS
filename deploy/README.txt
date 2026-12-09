@@ -6,7 +6,7 @@ in the mission - you never have to go to the LSO platform. Records every approac
 named after the pilot, the recovery case and the LSO's grade; has an instant replay, a black box that
 keeps the minutes before a mishap, and can stream the picture to an RTMP server.
 
-Needs: DCS World 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module, Windows 10 or 11, and the Microsoft Edge
+Needs: DCS World 2.9.33.31054, 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module, Windows 10 or 11, and the Microsoft Edge
 WebView2 Runtime, which Windows 11 (and an up-to-date Windows 10) already has. ILARTS's window is built on
 it. Without it, ILARTS does not open: it says the runtime is missing and offers Microsoft's download page,
 https://developer.microsoft.com/microsoft-edge/webview2/ (install the "Evergreen Bootstrapper").
@@ -92,8 +92,24 @@ window the controls get smaller rather than the pictures).
                the right button to zoom out (or turn the mouse wheel). REST: back to the camera's own
                view, and it stays there. AUTO: back to its view, then it follows what the selector
                under it says - the recovery (each landing aircraft from the round down until it taxis
-               out of the wires), the catapult nearest the camera, the active catapult, or catapult
-               1-4 (the aircraft on it, through the launch). Moving the joystick pauses AUTO until
+               out of the wires), the catapult nearest the camera, the active catapult, catapult 1-4
+               (the aircraft on it, through the launch), or the overhead break: BREAK LEAD, DASH 2,
+               SEC LEAD or DASH 4. While it waits, the camera frames the overhead entry (1 nm behind
+               the stern, 800 ft). A Case I flight is picked up in the last 3/4 nm before the stern, at
+               600-1000 ft, 300-400 KCAS, its track within 20 deg of BRC; the camera frames the whole
+               flight and zooms in as far as it can, then from the first break turn
+               follows that position of the echelon right formation (a smaller flight: its last
+               aircraft) to the trap, until it taxis out of the wires (or past the angled deck after a
+               bolter or wave-off). Then it frames the overhead entry again. In automatic recording, with the camera's REC on, it records its
+               own file of the flight ("Break <date> <time> <aircraft> ISLAND.mp4") from the moment the
+               flight is picked up; the approach recordings leave that camera out meanwhile.
+               Wires: on a Nimitz-class carrier the island camera's picture lists WIRE 1 .. WIRE 4 on
+               its right edge, between the corners, in the same text as its time and ship; a flashing
+               dot left of a wire marks the one an aircraft caught, until its pendant is back at the
+               ready position. Recordings, stills and streams of the island camera show it too. ILARTS sees
+               which wire DCS hides while it draws the caught one, or, when it cannot, estimates the
+               wire from where the aircraft stopped and keeps the dot until the aircraft has taxied out.
+               Moving the joystick pauses AUTO until
                AUTO or REST is pressed. A hangar camera has no AUTO or target: it stays where you
                put it, and its picture never shows rain or snow. FLIR (only with SETTINGS >
                Experimental > FLIR view on): that camera's picture in DCS's infrared view - see
@@ -117,7 +133,8 @@ window the controls get smaller rather than the pictures).
 Esc closes the window.
 
 Sources:      1 PLAT camera   2 LSO 1 (station screen)   3 LSO 2 (cue panel)   4 Island   5 Deck
-              (keys for monitor A)
+              (keys for monitor A). The PLAT's readouts have a faint outline: by day, black digits with a
+              soft light edge, so they stay readable over the dark deck.
 Carrier:      N / Shift+N next / previous carrier (or the SHIP arrows)
 Picture:      (of the source on program) A auto-levels, +/- exposure, arrows brightness/contrast,
               PgUp/PgDn gamma, R reset
@@ -145,6 +162,8 @@ RECORDING
           - Grade: the grade Supercarrier's LSO gives (human pilots only, and only when you fly single
             player or host the mission). It can arrive a few seconds after the video was saved; the
             file is then renamed. Without a grade the name ends in TRAP, BOLTER or WAVE-OFF.
+          - Wire: the wire a trap caught, for every aircraft (AI and human, host or client), as in
+            "... TRAP wire 2.mp4"; Supercarrier's grade, when there is one, says it too.
         Closely spaced aircraft each get their own file, recorded at the same time. Aircraft that turn
         into the groove are recorded from the moment they come into the picture (out to 2 nm); long
         straight-in (Case III) approaches from 1.5 nm. A pass recording is about 1 minute at most and
@@ -381,8 +400,8 @@ settings, the log) stays on your PC. It connects to the network for two things o
 set up yourself, to the server you enter, and the check for updates (unless you switch it off): once a
 day it asks GitHub's public API for the newest release, sending nothing about you or your PC, and it
 downloads the setup program from GitHub when you click INSTALL.
-The log (%LOCALAPPDATA%\ILARTS\ILARTS.log) can show your Windows user name in file paths; it only
-leaves your PC if you attach it to a bug report. The window is drawn by Microsoft's WebView2 runtime,
+The logs (%LOCALAPPDATA%\ILARTS\ILARTS <date> <time>.log) can show your Windows user name in file
+paths; they only leave your PC if you attach it to a bug report. The window is drawn by Microsoft's WebView2 runtime,
 which follows your Windows diagnostic data settings.
 
 
@@ -419,8 +438,9 @@ PROBLEMS
 The user guide: Mods\tech\ILARTS\DCS-ILARTS-Guide.pdf (Start menu > "DCS ILARTS - User Guide"), and
 the same as a web page: Mods\tech\ILARTS\DCS-ILARTS-Guide.html.
 Report it at https://github.com/Nubs-dev/DCS-ILARTS/issues with your ILARTS version (SETTINGS >
-Installation > Version) and attach the log: %LOCALAPPDATA%\ILARTS\ILARTS.log
-(SETTINGS > Installation > Logs > OPEN opens its folder). For a frame rate problem, attach a benchmark
+Installation > Version) and attach the log: the newest "ILARTS <date> <time>.log" in
+%LOCALAPPDATA%\ILARTS (SETTINGS > Installation > Logs > OPEN opens the folder). Each DCS session writes
+its own log, named after the date and time it started; ILARTS keeps the newest 30. For a frame rate problem, attach a benchmark
 report as well (see BENCHMARK).
 You can also report bugs in the #ilarts-issues forum on Discord: https://discord.gg/qsjedwKHNr
 DCS or another mod misbehaves with ILARTS installed: ILARTS has not been tested with other mods. Disable

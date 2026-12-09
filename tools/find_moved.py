@@ -226,10 +226,20 @@ def main():
                 if all(img[start + 8 * k:start + 8 * k + 8] == struct.pack('<Q', m.base + w) for k, w in known):
                     cands.add(start)
                 i = img.find(q, i + 1)
+        how = '%d of %d slots known' % (len(known), len(want))
+        if not cands:
+            # None of its slots is in code found above: the same vtable when every slot still holds the old address
+            # (nothing it points to moved; 2.9.33's SceneManagerRenderGraph).
+            q = b''.join(struct.pack('<Q', m.base + r) for r in s['p'])
+            i = img.find(q)
+            while i >= 0:
+                cands.add(i)
+                i = img.find(q, i + 1)
+            how += '; every slot as before' if cands else ''
         hit = next(iter(cands)) if len(cands) == 1 else None
-        print('  %-7s %-18s +0x%X -> %s  (%d of %d slots known)  %s' % (
+        print('  %-7s %-18s +0x%X -> %s  (%s)  %s' % (
             'VTABLE', s['mod'], s['rva'], '+0x%X' % hit if hit is not None else 'not found' if not cands else 'AMBIGUOUS',
-            len(known), len(want), s['why']))
+            how, s['why']))
         if hit is not None and (s['mod'], s['rva']) in ptr_field:
             name, delta = ptr_field[(s['mod'], s['rva'])]
             new[name] = hit - delta
@@ -237,16 +247,42 @@ def main():
                 for k in range(s['n']):
                     if mo == s['mod'] and f not in new and OLDA[f] == s['p'][k] and want[k] is None:
                         new[f] = int.from_bytes(img[hit + 8 * k:hit + 8 * k + 8], 'little') - m.base
+    # Fields no fingerprint covers (a call site the code checks itself, a global no fingerprint reads): when the
+    # nearest found fields of the same module below and above it moved by the same amount, it most likely did too
+    # (only one of them: when it is within 0x100 bytes, e.g. enSide beside enImpl). Printed with a note: check each by
+    # hand (the code around it in the old build's .inc, or the old DLLs).
+    guessed = set()
+    for f, mo, _ in dcs_builds.FIELDS:
+        if f in new or mo == 'DCS.exe':
+            continue
+        v = OLDA[f]
+        found = [(OLDA[g], new[g] - OLDA[g]) for g, gm, _ in dcs_builds.FIELDS if gm == mo and g in new]
+        below = max((x for x in found if x[0] < v), default=None)
+        above = min((x for x in found if x[0] > v), default=None)
+        if below and above and below[1] == above[1]:
+            new[f] = v + below[1]
+            guessed.add(f)
+        elif below and not above and v - below[0] <= 0x100:
+            new[f] = v + below[1]
+            guessed.add(f)
+        elif above and not below and above[0] - v <= 0x100:
+            new[f] = v + above[1]
+            guessed.add(f)
     build = mod('Visualizer.dll').version()
     print()
-    print("Proposed row for tools/dcs_builds.py (None: find by hand; check every value):")
+    print("Proposed row for tools/dcs_builds.py (None: find by hand; check every value, above all the 'from its "
+          "neighbours' ones):")
     print("    '%s': dict(" % build)
-    print('        COMMON,' if all(new.get(k) == v for k, v in dcs_builds.COMMON.items()) else '        # COMMON changed')
+    print('        COMMON,' if all(new.get(k) == v for k, v in dcs_builds.COMMON.items() if k not in guessed)
+          else '        # COMMON changed')
     for f, mo, _ in dcs_builds.FIELDS:
-        if f in dcs_builds.COMMON and new.get(f) == dcs_builds.COMMON[f]:
+        if f in dcs_builds.COMMON and new.get(f) == dcs_builds.COMMON[f] and f not in guessed:
             continue
         v = new.get(f)
-        print('        %s=%s,%s' % (f, '0x%X' % v if v is not None else 'None', '' if v == OLDA[f] else '  # was 0x%X' % OLDA[f]))
+        notes = [] if v == OLDA[f] else ['was 0x%X' % OLDA[f]]
+        if f in guessed:
+            notes.append('from its neighbours')
+        print('        %s=%s,%s' % (f, '0x%X' % v if v is not None else 'None', '  # ' + '; '.join(notes) if notes else ''))
     print('    ),')
 
 

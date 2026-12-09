@@ -22,10 +22,10 @@ replay, a black box and live outputs to OBS, Discord and streaming services are 
 
 | | |
 |---|---|
-| **PLAT and LSO screens, anywhere** | The PLAT camera (ILARTS), the LSO station screen and the cue panel run from mission start. You can be in a cockpit, on another ship or in the F10 map. |
-| **Deck cameras** | An island camera follows each landing aircraft from the round down. Deck positions include the bow bubble, catapult 1, the crotch, elevators 1-3, the corral, the waist bubble and the junkyard, and six in the hangar bay: both ends and opposite each of the four elevators. The lists show them under FLIGHT DECK and HANGAR DECK. Pan, tilt and zoom them with an on-screen joystick; the hangar cameras don't track (no AUTO). CYCLE steps a monitor through the deck positions you tick, on a timer. Each camera on screen costs DCS frame rate, so show only the ones you need. |
+| **PLAT and LSO screens, anywhere** | The PLAT camera (ILARTS), the LSO station screen and the cue panel run from mission start. You can be in a cockpit, on another ship or in the F10 map. The PLAT's readouts have a faint outline, so the black day digits stay readable over the dark deck. |
+| **Deck cameras** | An island camera follows each landing aircraft from the round down, or a Case I flight in the overhead break: it watches the overhead entry, frames the flight as it closes on the stern, then follows the aircraft you pick (lead, dash 2, section lead or dash 4) through the break to the trap, zooming with the distance. On a Nimitz-class carrier the island camera's picture lists WIRE 1-4 on its right edge, between the corners, in the same text as its time and ship, with a flashing dot beside the wire an aircraft caught until its pendant is back at the ready position (in recordings too). Deck positions include the bow bubble, catapult 1, the crotch, elevators 1-3, the corral, the waist bubble and the junkyard, and six in the hangar bay: both ends and opposite each of the four elevators. The lists show them under FLIGHT DECK and HANGAR DECK. Pan, tilt and zoom them with an on-screen joystick; the hangar cameras don't track (no AUTO). CYCLE steps a monitor through the deck positions you tick, on a timer. Each camera on screen costs DCS frame rate, so show only the ones you need. |
 | **Console** | Laid out like the ship's station: monitor A (program), monitor B or four previews, levels, PTZ, a VTR remote, presets and a ship selector. The layout fills any window shape. |
-| **Automatic pass recording** | Each approach goes into its own MP4, from just before the groove until a few seconds after the trap, bolter or wave-off. The file is named like `2026-11-13 21-04-10 Viper Case III (OK) wire 3 PLAT.mp4`. Recordings stay under 20 MB, so they fit Discord. With COMP on, each recording is one 1080p composite of the recorded sources instead of a file per source. The ACFT key chooses whose approaches: your aircraft, your section, your flight or all. |
+| **Automatic pass recording** | Each approach goes into its own MP4, from just before the groove until a few seconds after the trap, bolter or wave-off. The file is named like `2026-11-13 21-04-10 Viper Case III (OK) wire 3 PLAT.mp4`. After a trap the name has the wire caught, for AI and human pilots alike. Recordings stay under 20 MB, so they fit Discord. With COMP on, each recording is one 1080p composite of the recorded sources instead of a file per source. The ACFT key chooses whose approaches: your aircraft, your section, your flight or all. A camera that follows the overhead break records its own file of each flight, from when it picks the flight up behind the stern to the taxi out of the wires. |
 | **Instant replay** | Replay the last pass: pause, step frame by frame, slow motion, save. |
 | **Stills** | One key saves a PNG of each recorded source (or one composite with COMP on), named with the DCS mission time. |
 | **A folder per mission** | Recordings, black box files, saved replays and stills go into one folder for each mission, named like `2026-11-17 1432 Case I recovery`. An optional storage limit deletes the oldest recordings when the folder gets too big. |
@@ -39,7 +39,7 @@ replay, a black box and live outputs to OBS, Discord and streaming services are 
 
 ## Requirements
 
-- DCS World **2.9.32.30490** or **2.9.31.29434** with the **Supercarrier** module. ILARTS checks the DCS version at
+- DCS World **2.9.33.31054**, **2.9.32.30490** or **2.9.31.29434** with the **Supercarrier** module. ILARTS checks the DCS version at
   each mission start and uses what it knows of that version. On a version it does not know, it runs only if the
   parts of DCS it depends on are unchanged, and otherwise switches itself off. DCS continues to operate normally.
 - Windows 10 or 11, 64-bit. Virtual webcams need Windows 11.
@@ -188,8 +188,8 @@ DCS ILARTS collects no data: no telemetry, no account. Everything it makes (reco
 stays on your PC. It connects to the network for two things only: an RTMP stream you set up yourself, to the server
 you enter, and the check for updates (unless you switch it off): once a day it asks GitHub's public API for the newest
 release of DCS ILARTS, sending nothing about you or your PC (a generic `ILARTS-updater/<version>` user agent, no
-account), and downloads the setup program from GitHub when you click INSTALL. The log
-(`%LOCALAPPDATA%\ILARTS\ILARTS.log`) can show your Windows user name in file paths; it only leaves your PC if you
+account), and downloads the setup program from GitHub when you click INSTALL. The logs
+(`%LOCALAPPDATA%\ILARTS\ILARTS <date> <time>.log`) can show your Windows user name in file paths; it only leaves your PC if you
 attach it to a bug report. The window is drawn by Microsoft's WebView2 runtime, which follows your Windows
 diagnostic data settings.
 
@@ -233,6 +233,8 @@ Evergreen Bootstrapper from Microsoft's page, then start ILARTS again. If ILARTS
 start it again; if that keeps happening, reinstall the WebView2 Runtime from the same page.
 
 [Open an issue](https://github.com/Nubs-dev/DCS-ILARTS/issues) with your ILARTS version (SETTINGS > Installation > Version)
-and attach the log: `%LOCALAPPDATA%\ILARTS\ILARTS.log` (SETTINGS > Installation > Logs > **OPEN** opens its folder).
+and attach the log: the newest `ILARTS <date> <time>.log` in `%LOCALAPPDATA%\ILARTS` (SETTINGS > Installation > Logs >
+**OPEN** opens the folder). Each DCS session writes its own log, named after the date and time it started; ILARTS
+keeps the newest 30.
 For a frame rate problem, a benchmark report helps too (see Benchmark above).
 You can also report bugs in the #ilarts-issues forum on [Discord](https://discord.gg/qsjedwKHNr).

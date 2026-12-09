@@ -1,7 +1,7 @@
 // Opt-in engine probe + Lua 5.1 module entry point (luaopen_ILARTS).
 //
 // This is the only file that calls DCS engine code. It calls exactly three DX11Renderer
-// methods whose behaviour was verified by disassembly for DCS 2.9.25 and again for 2.9.31 and 2.9.32 (docs/FINDINGS.md):
+// methods whose behaviour was verified by disassembly for DCS 2.9.25 and again for 2.9.31, 2.9.32 and 2.9.33 (docs/FINDINGS.md):
 //
 //   bool        isRenderTargetExists(const char* name)  - name lookup; releases its own reference
 //   const char* getResourcesList()                      - text listing of the texture manager;
@@ -13,7 +13,7 @@
 //     dx11backend.dll (so the object really is a DX11Renderer, primary base).
 //   * Each method's exported address must occupy a slot in that vtable (so the export is the
 //     implementation this object dispatches to).
-//   * bin-mt is accepted: in 2.9.31.29434 and 2.9.32.30490 (as in 2.9.25) its modules are byte-identical to bin.
+//   * bin-mt is accepted: in 2.9.31.29434, 2.9.32.30490 and 2.9.33.31054 (as in 2.9.25) its modules are byte-identical to bin.
 //   * Calls run inside SEH; any exception disables all further engine calls for the session.
 //
 // Nothing here runs at load time. The Lua functions run on whatever thread DCS calls the
@@ -43,6 +43,7 @@
 #include "plat_cam.h"
 #include "extra_cams.h"
 #include "frame_pace.h"
+#include "arresting_wires.h"
 #include "mfd.h"
 #include "render_callback.h"
 #include "share.h"
@@ -440,6 +441,23 @@ int L_frame_count(lua_State* L) {
 
 // ILARTS.pace('begin' | 'end', kind)   the hook's own work (frame_pace.h: 0 step, 1 carrier tick, 2 frame callback)
 // ILARTS.pace('report') -> summary | nil   frames and work since the last report (FRAMEPACE lines)
+// ILARTS.wires('watch', carrierType)   the carrier whose wires to read ("CVN_71" ...)
+// ILARTS.wires() -> "mask age_ms v1 v2 v3 v4 model" | "none"   (arresting_wires.h)
+int L_wires(lua_State* L) {
+    LogScope log;
+    const char* a = lua.gettop(L) >= 1 ? lua.tolstring(L, 1, nullptr) : nullptr;
+    if (a && strcmp(a, "watch") == 0) {
+        WiresWatch(lua.gettop(L) >= 2 ? lua.tolstring(L, 2, nullptr) : nullptr);
+        return 0;
+    }
+    if (a && strcmp(a, "reset") == 0) {
+        WiresReset();
+        return 0;
+    }
+    lua.pushstring(L, WiresPoll().c_str());
+    return 1;
+}
+
 int L_pace(lua_State* L) {
     const char* a = lua.gettop(L) >= 1 ? lua.tolstring(L, 1, nullptr) : nullptr;
     if (!a) return 0;
@@ -470,6 +488,7 @@ int L_rt_exists(lua_State* L) {
 //   'set', index, px, py, pz, lx, ly, lz, fovDeg, aspect, source, type
 //   'enable', mask -> true | nil, reason       'mask' -> "mask"      'stats' -> summary      'remove'
 //   'track', index, x, y, z, modelTime  (aim at an aircraft, carrier's axes)   'track', index  (stop)
+//   'break', index, sel, modelTime, la0, la1, lw, list -> state, who   (the overhead break, ExtraCamsBreak; sel 0 = reset)
 int L_extra_cam(lua_State* L) {
     LogScope log;
     const char* a = lua.gettop(L) >= 1 ? lua.tolstring(L, 1, nullptr) : nullptr;
@@ -522,6 +541,18 @@ int L_extra_cam(lua_State* L) {
             ExtraCamsTrack(i, nullptr, 0);
         }
         return 0;
+    }
+    if (act == "break") {
+        const int n = lua.gettop(L);
+        const int i = n >= 2 ? static_cast<int>(lua.tonumber(L, 2)) : -1;
+        const int sel = n >= 3 ? static_cast<int>(lua.tonumber(L, 3)) : 0;
+        const char* list = n >= 8 ? lua.tolstring(L, 8, nullptr) : nullptr;
+        const std::string r = ExtraCamsBreak(i, sel, n >= 4 ? lua.tonumber(L, 4) : 0, list, n >= 5 ? lua.tonumber(L, 5) : -160,
+                                             n >= 6 ? lua.tonumber(L, 6) : 120, n >= 7 ? lua.tonumber(L, 7) : 13);
+        const size_t bar = r.find('|');
+        lua.pushstring(L, r.substr(0, bar).c_str());
+        lua.pushstring(L, bar == std::string::npos ? "" : r.substr(bar + 1).c_str());
+        return 2;
     }
     if (act == "mask") {
         char b[16];
@@ -1171,7 +1202,7 @@ extern "C" __declspec(dllexport) int luaopen_ILARTS(lsodiag::lua_State* L) {
                {"share_cameras", L_share_cameras}, {"share_camera_control", L_share_camera_control},
                {"bench", L_bench},
                {"share_camera_view", L_share_camera_view}, {"share_camera_views", L_share_camera_views}, {"share_mishap", L_share_mishap},
-               {"share_retarget", L_share_retarget}, {"frame_count", L_frame_count}, {"rt_exists", L_rt_exists}, {"pace", L_pace}, {"extra_cam", L_extra_cam},
+               {"share_retarget", L_share_retarget}, {"frame_count", L_frame_count}, {"rt_exists", L_rt_exists}, {"pace", L_pace}, {"wires", L_wires}, {"extra_cam", L_extra_cam},
                {"mfd_viewports", L_mfd_viewports}, {"mark_lsoframe", L_mark_lsoframe},
                {"renderer_callbacks", L_renderer_callbacks}, {"lso_camera", L_lso_camera}, {"keep_plat", L_keep_plat}, {"plat_ui", L_plat_ui}, {"view_calls", L_view_calls}, {"clouds", L_clouds}, {"plat_origin", L_plat_origin}, {"map_objects", L_map_objects},{"memscan", L_memscan}, {"hull_scan", L_hull_scan}, {"hull_refresh", L_hull_refresh}, {"own_canopy", L_own_canopy},{"night_sky", L_night_sky},{"rain", L_rain},{"plat_cam", L_plat_cam}, {"sc_override", L_sc_override}, {"set_mfd_resolution", L_set_mfd_resolution}, {"log", L_log}, {"logpath", L_logpath}, {"launch_viewer", L_launch_viewer}};
     for (const auto& f : fns) {

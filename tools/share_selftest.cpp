@@ -169,7 +169,7 @@ bool TestFormat(IDXGIAdapter1* adapter, DXGI_FORMAT fmt, const char* name, uint3
 // Uses the adapter with the most dedicated VRAM (the discrete GPU DCS uses).
 // --passes <own>:<flags>,<flags>,... (with --serve, before the .dds files): also fakes the hook's passes (protocol v8 whose-pass
 // flags): Header::ownAircraft = <own> (0 not reported, 1 in an aircraft, 2 none) and one pass per <flags> value (bits:
-// 1 own, 2 section, 4 flight), pass n under way from 6 + 8 (n - 1) s for 4 s, then a trap.
+// 1 own, 2 section, 4 flight), pass n under way from 6 + 8 (n - 1) s for 4 s, then a trap on wire 3.
 struct FakePasses {
     uint32_t own = 0;
     std::vector<uint32_t> flags;
@@ -198,6 +198,7 @@ void FakePassTick(lsoshare::Header* hdr, double t) {
         strcpy_s(p.carrier, "CVN_72");
         p.caseNo = 1;
         sprintf_s(p.callsign, "Flags%u", g_fake.flags[k]);
+        if (!p.active) strcpy_s(p.wire, "3");  // the trap caught wire 3 (the file name's "TRAP wire 3")
         hdr->passFlags[n] = g_fake.flags[k];
         static int printed = -1;
         if (p.active && k > printed) {
@@ -209,6 +210,81 @@ void FakePassTick(lsoshare::Header* hdr, double t) {
     }
     MemoryBarrier();
     hdr->passCount = n;
+}
+
+// --follow S:D[:who] (with --serve and --cams): camera 0 (ISLAND) stands in for one following the overhead break
+// (protocol v11 Header::follow): a flight acquired at S s (seq + 1, state 1), the break at S + D/2 (state 2, who), the
+// tracking ended at S + D (state 0). Several --follow: one flight each.
+struct FakeFollow {
+    double at = 0, dur = 0;
+    std::string who = "Hawk 1-1";
+};
+std::vector<FakeFollow> g_follow;
+
+void FakeFollowTick(lsoshare::Header* hdr, double t) {
+    auto& f = hdr->follow[0];
+    int state = 0;
+    const char* who = "";
+    for (size_t k = 0; k < g_follow.size(); ++k) {
+        const FakeFollow& x = g_follow[k];
+        if (t < x.at || t >= x.at + x.dur) continue;
+        state = t < x.at + x.dur / 2 ? 1 : 2;
+        who = state == 2 ? x.who.c_str() : "";
+        if (f.seq < static_cast<LONG>(k + 1)) {  // acquired
+            strncpy_s(f.who, who, _TRUNCATE);
+            f.state = state;
+            MemoryBarrier();
+            InterlockedExchange(&f.seq, static_cast<LONG>(k + 1));
+            printf("follow %zu: flight acquired\n", k + 1);
+            fflush(stdout);
+        }
+    }
+    if (f.state != state) {
+        printf("follow: state %d %s\n", state, who);
+        fflush(stdout);
+    }
+    strncpy_s(f.who, who, _TRUNCATE);
+    f.state = state;
+}
+
+// --sym day|night|dcs-day (with --serve): stands in for the hook's PLAT text values (Header::sym): an aircraft closing on the
+// deck (distance, speed and sink change every second). dcs-day: DCS's own overlay is in LSOFRAME (dcsOverlay = 1).
+std::string g_sym;
+void FakeSymTick(lsoshare::Header* hdr, double t) {
+    if (g_sym.empty()) return;
+    auto& y = hdr->sym;
+    y.valid = 1;
+    y.dcsOverlay = g_sym == "dcs-day" ? 1 : 0;
+    y.night = g_sym == "night" ? 1 : 0;
+    y.statusVisible = 1;
+    y.waveoff = 0;
+    const int s = static_cast<int>(t);
+    strcpy_s(y.date, "12-03-06");
+    sprintf_s(y.time, "08:42:%02d", s % 60);
+    strcpy_s(y.status, "C");
+    strcpy_s(y.carrierId, "71");
+    strcpy_s(y.deckWind, "30");
+    sprintf_s(y.speed, "%03d", 140 + s % 10);
+    sprintf_s(y.distance, "%05d", std::max(0, 6000 - 200 * s) / 100 * 100);
+    sprintf_s(y.sink, "%02d", 7 + s % 5);
+    y.gateFovDeg = 17, y.gateDistance = 1000, y.gateDeltaH = 0;
+    MemoryBarrier();
+    InterlockedIncrement(&y.seq);
+}
+
+// --wires (with --serve): stands in for the hook's arresting wires (Header::wires, v12): wire 1, 2, 3, 4 out in turn for
+// 3 s each, then 3 s with none.
+bool g_wires = false;
+void FakeWiresTick(lsoshare::Header* hdr, double t) {
+    if (!g_wires) return;
+    const int k = static_cast<int>(t / 3) % 5;
+    const uint32_t lit = k < 4 ? 1u << k : 0;
+    if (hdr->wires.lit != lit || hdr->wires.valid != 1) {
+        printf("wires: %s\n", k < 4 ? std::to_string(k + 1).c_str() : "none");
+        fflush(stdout);
+    }
+    hdr->wires.valid = 1;
+    hdr->wires.lit = lit;
 }
 
 // --cams <n>: also stands in for the extra cameras (protocol v7): ISLAND and the deck camera's 5 render slots DECK ..
@@ -756,6 +832,9 @@ int Serve(int seconds, int files, wchar_t** paths, const std::vector<std::wstrin
             hdr->magic = lsoshare::kMagic;
         }
         FakePassTick(hdr, (GetTickCount64() - begin) / 1000.0);
+        if (!g_follow.empty()) FakeFollowTick(hdr, (GetTickCount64() - begin) / 1000.0);
+        FakeSymTick(hdr, (GetTickCount64() - begin) / 1000.0);
+        FakeWiresTick(hdr, (GetTickCount64() - begin) / 1000.0);
         FakeCamTick(hdr, ctx, GetTickCount64(), begin);
         for (int i = 0; i < count + camCount; ++i) {
             Served& s = served[i];
@@ -826,6 +905,25 @@ int wmain(int argc, wchar_t** argv) {
                 const wchar_t* c = wcschr(argv[i + 1], L':');
                 (pause ? g_bench.pauseAt : g_bench.stallAt) = _wtof(argv[i + 1]);
                 (pause ? g_bench.pauseFor : g_bench.stallFor) = c ? _wtof(c + 1) : 5;
+            }
+            else if (wcscmp(argv[i], L"--wires") == 0 && --i >= 0) g_wires = true;  // no value: i + 2 steps one
+            else if (wcscmp(argv[i], L"--sym") == 0) {
+                char b[16] = {};
+                WideCharToMultiByte(CP_UTF8, 0, argv[i + 1], -1, b, sizeof(b) - 1, nullptr, nullptr);
+                g_sym = b;
+            }
+            else if (wcscmp(argv[i], L"--follow") == 0) {  // S:D[:who]
+                FakeFollow f;
+                f.at = _wtof(argv[i + 1]);
+                const wchar_t* c = wcschr(argv[i + 1], L':');
+                if (c) f.dur = _wtof(c + 1);
+                const wchar_t* w = c ? wcschr(c + 1, L':') : nullptr;
+                if (w) {
+                    char b[64] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, w + 1, -1, b, sizeof(b) - 1, nullptr, nullptr);
+                    f.who = b;
+                }
+                g_follow.push_back(f);
             }
             else if (wcscmp(argv[i], L"--passes") == 0) {
                 g_fake.on = true;

@@ -117,6 +117,8 @@
 .bars{position:absolute;inset:0;background:repeating-linear-gradient(90deg,#BDBDBD 0 14.28%,#BDBD3C 14.28% 28.56%,#3CBDBD 28.56% 42.84%,#3CBD3C 42.84% 57.12%,#BD3CBD 57.12% 71.4%,#BD3C3C 71.4% 85.68%,#3C3CBD 85.68% 100%);filter:saturate(.35) brightness(.55)}
 @keyframes blinkkf{0%,100%{opacity:1}50%{opacity:.25}}
 .blink{animation:blinkkf 1s steps(2) infinite}
+@keyframes flashkf{0%,49.9%{opacity:1}50%,100%{opacity:0}}
+.flash{animation:flashkf 1s infinite}
 .wrap{min-height:100vh;display:flex;flex-direction:column}
 :host([fit]){height:100%}
 :host([fit]) .wrap{height:100%;min-height:0}
@@ -305,6 +307,7 @@ select.fld option{background:#0A100B;color:#8EE089}
 <span class="burn" data-o="time" style="left:14px;top:10px;font-size:15px"></span>
 <span class="burn" data-o="ship" style="right:14px;top:10px;font-size:15px"></span>
 <span class="burn" data-o="name" style="left:14px;bottom:10px;font-size:15px"></span>
+<span class="burn" data-o="wires" style="right:14px;top:50%;transform:translateY(-50%);font-size:15px;line-height:20px;text-align:right"></span>
 <span class="burn" data-o="rec" style="right:14px;bottom:10px;font-size:15px"></span></div>`;
 
   // Greedy rows, as flex-wrap breaks them: the height of items [w, h] packed into `width` (Infinity: one is wider).
@@ -572,7 +575,14 @@ select.fld option{background:#0A100B;color:#8EE089}
       if (Array.isArray(s.monitors) && s.monitors[u] && s.monitors[u].picture) s.monitors[u].picture[k] = x;  // shown at once; the host's next state confirms
       else if (s.picture && u === 0) s.picture[k] = x;
       this._update();
-      this._cmd('knob', { key: k, value: +x.toFixed(4), mon: u });
+      // to the host at most once a frame (a mouse moves far more often): the latest value of each knob
+      (this._knobOut || (this._knobOut = new Map())).set(u + ':' + k, { key: k, value: +x.toFixed(4), mon: u });
+      if (!this._knobRaf) this._knobRaf = requestAnimationFrame(() => {
+        this._knobRaf = 0;
+        const out = [...this._knobOut.values()];
+        this._knobOut.clear();
+        out.forEach(c => this._cmd('knob', c));
+      });
     }
     _knobDrag(u, k, e) {
       e.preventDefault();
@@ -1256,6 +1266,13 @@ ${row('FOV', 'fov', 0)}<div class="sep"></div>
       this._set(o('time'), burn ? m.time || '' : '');
       this._set(o('ship'), burn ? m.ship || '— — —' : '');
       this._set(o('name'), burn ? (m.burnName != null ? m.burnName : m.name) || '' : '');
+      {  // the island camera: the arresting wires, on the right edge between the corners; a flashing dot beside a wire out of the ready position
+        const we = o('wires'), wl = burn && m.wires != null ? m.wires | 0 : -1;
+        if (we.dataset.k !== String(wl)) {
+          we.dataset.k = String(wl);
+          we.innerHTML = wl < 0 ? '' : [1, 2, 3, 4].map(n => `<span class="flash"${wl & (1 << (n - 1)) ? '' : ' style="visibility:hidden"'}>●</span> WIRE ${n}`).join('\n');
+        }
+      }
       const play = !!vtr.play && (isProgram || !!m.replay), recNow = !!vtr.rec && (m.rec !== false);
       const br = o('rec');
       this._set(br, play ? '▶ REPLAY ' + (vtr.replayTime || '') + (vtr.speed ? ' ' + vtr.speed : '') : recNow && m.signal ? '● REC' : '');

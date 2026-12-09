@@ -36,7 +36,8 @@ std::string ExtraCamsEnable(unsigned mask);
 unsigned ExtraCamsMask();
 
 // The camera's pan head while it tracks (ptz.h): fixed rate (deg/s), ramp up / down time (s), and how far off
-// (deg) the aircraft may be before the camera moves. The camera only pans; its tilt stays the rest view's.
+// (deg) the aircraft may be before the camera moves. The camera only pans; its tilt stays the rest view's (but see
+// ExtraCamsTrackAim).
 // only: while tracking, +1 = pans only toward larger pan angles (atan2(z, x) in the carrier's axes: for a camera
 // looking aft that is to the right), -1 = only smaller, 0 = both ways. The return to the rest view is not limited.
 void ExtraCamsPtz(int index, double rateDeg, double rampSeconds, double deadbandDeg, int only);
@@ -44,6 +45,16 @@ void ExtraCamsPtz(int index, double rateDeg, double rampSeconds, double deadband
 // Camera `index` aims at an aircraft at p (carrier's axes, m) at mission time modelTime (s); called ~10 times
 // a second while it lasts. p = nullptr: back to the camera's own look-at point (eased).
 void ExtraCamsTrack(int index, const double* p, double modelTime);
+// The same, and the tilt and zoom follow too (fovDeg: the horizontal field of view wanted, at most the rest view's):
+// the overhead break. The pan goes both ways, its deadband shrinks with the zoom. cut: p is another target than the
+// last one (no velocity from the jump).
+void ExtraCamsTrackAim(int index, const double* p, double modelTime, double fovDeg, bool cut = false);
+
+// The overhead break (break_track.h): one step of camera `index`'s tracker with the hook's aircraft list ("key|al|lat|
+// ht|air|rs|name;..."), sel = the position it follows (1 lead, 2 dash 2, 3 section lead, 4 dash 4; 0 = the camera follows
+// something else: its tracker is reset). It aims the camera (ExtraCamsTrackAim), writes Header::follow and logs what
+// happens. Lua thread. Returns "state|who" (0 idle, 1 framing the flight, 2 following one aircraft).
+std::string ExtraCamsBreak(int index, int sel, double modelTime, const char* list, double la0, double la1, double lw);
 
 // For the render origin fix: is the world position within `metres` of a camera that is rendering (as of this
 // frame)? And: is `name` the render target ("mfd30") of a camera that is rendering?

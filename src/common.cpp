@@ -3,47 +3,90 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace lsodiag {
 namespace {
 std::mutex g_logMutex;
 std::atomic<bool> g_verbose{false};
-constexpr LONGLONG kLogRotateBytes = 5LL * 1024 * 1024;  // at open: a bigger log becomes diagnostic.old.log
+// One log per DCS session: "ILARTS <date> <time>.log", named when this process first opens it. A log that has
+// grown past kLogRotateBytes is continued in a new file (new time) the next time it is opened. Only the
+// kKeepLogs newest session logs are kept.
+constexpr LONGLONG kLogRotateBytes = 5LL * 1024 * 1024;
+constexpr size_t kKeepLogs = 30;
 HANDLE g_log = INVALID_HANDLE_VALUE;
 int g_logRefs = 0;
 std::wstring g_logPath;
 
-std::wstring ResolveLogPath() {
+// %LOCALAPPDATA%\ILARTS (made if missing), else the temp folder's ILARTS; "" = neither (the current folder).
+std::wstring LogFolder() {
     wchar_t base[MAX_PATH]{};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) {
         n = GetTempPathW(MAX_PATH, base);  // never fall back to the unpredictable CWD
-        if (n == 0 || n >= MAX_PATH) return L"ILARTS.log";
+        if (n == 0 || n >= MAX_PATH) return {};
     }
     std::wstring dir(base);
     if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
     dir += L"\\ILARTS";
     CreateDirectoryW(dir.c_str(), nullptr);  // ERROR_ALREADY_EXISTS is fine
-    return dir + L"\\ILARTS.log";
+    return dir;
+}
+
+// A new session log's path: "ILARTS 2026-11-29 18-25-08.log" (local time; " 2", " 3" ... if that name is taken).
+std::wstring NewLogPath(const std::wstring& dir) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t stem[64];
+    swprintf_s(stem, L"ILARTS %04u-%02u-%02u %02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    const std::wstring prefix = dir.empty() ? std::wstring() : dir + L"\\";
+    std::wstring path = prefix + stem + L".log";
+    for (int k = 2; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES && k < 100; ++k)
+        path = prefix + stem + L" " + std::to_wstring(k) + L".log";
+    return path;
+}
+
+// Deletes the oldest session logs beyond kKeepLogs (by name, which sorts by time). Only names of exactly the form
+// NewLogPath makes; the one in use is never deleted.
+void PruneLogs(const std::wstring& dir, const std::wstring& keep) {
+    if (dir.empty()) return;
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\ILARTS ????-??-?? ??-??-??*.log").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (names.size() <= kKeepLogs) return;
+    std::sort(names.begin(), names.end());
+    for (size_t i = 0; i + kKeepLogs < names.size(); ++i) {
+        const std::wstring path = dir + L"\\" + names[i];
+        if (_wcsicmp(path.c_str(), keep.c_str()) != 0) DeleteFileW(path.c_str());
+    }
 }
 }  // namespace
 
 bool OpenLog() {
     std::lock_guard<std::mutex> lock(g_logMutex);
     if (g_log == INVALID_HANDLE_VALUE) {
-        g_logPath = ResolveLogPath();
         WIN32_FILE_ATTRIBUTE_DATA fa{};
-        if (GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &fa) &&
-            ((static_cast<LONGLONG>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow) > kLogRotateBytes) {
-            std::wstring old = g_logPath.substr(0, g_logPath.size() - 4) + L".old.log";
-            MoveFileExW(g_logPath.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+        const bool full = !g_logPath.empty() && GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &fa) &&
+                          ((static_cast<LONGLONG>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow) > kLogRotateBytes;
+        const bool fresh = g_logPath.empty() || full;
+        std::wstring dir;
+        if (fresh) {
+            dir = LogFolder();
+            g_logPath = NewLogPath(dir);
         }
         g_log = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (g_log == INVALID_HANDLE_VALUE) return false;
+        if (fresh) PruneLogs(dir, g_logPath);  // after the new one exists, so it counts among the kept
     }
     ++g_logRefs;
     return true;

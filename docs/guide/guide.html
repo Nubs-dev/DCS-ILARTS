@@ -109,7 +109,7 @@ figcaption { font-size: 8.4pt; color: var(--mute); margin-top: 3pt; }
     <li><span>10</span>Problems</li>
     <li><span>11</span>Limitations and known issues</li>
   </ul>
-  <div class="meta">Version {{VERSION}}. For DCS World 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module.<br>
+  <div class="meta">Version {{VERSION}}. For DCS World 2.9.33.31054, 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module.<br>
   DCS ILARTS is an independent community mod. Eagle Dynamics does not make, support or endorse it.
   DCS World and Supercarrier are trademarks of Eagle Dynamics SA.<br>
   Mod compatibility: DCS ILARTS was not tested with other mods.<br>
@@ -127,15 +127,15 @@ from all locations in the mission. You do not need to go to the LSO platform.</p
 <p>The window shows these pictures (sources):</p>
 <table>
 <thead><tr><th>Source</th><th>Picture</th></tr></thead>
-<tr><td class="c"><span class="key">PLAT</span></td><td>The PLAT camera (ILARTS) in the flight deck, with the PLAT symbols.</td></tr>
+<tr><td class="c"><span class="key">PLAT</span></td><td>The PLAT camera (ILARTS) in the flight deck, with the PLAT symbols. By day the symbols are black with a faint light outline, so that you can read them on the dark deck.</td></tr>
 <tr><td class="c"><span class="key">LSO 1</span></td><td>The LSO station screen.</td></tr>
 <tr><td class="c"><span class="key">LSO 2</span></td><td>The LSO cue panel.</td></tr>
-<tr><td class="c"><span class="key">ISLAND</span></td><td>A camera on the island. In AUTO mode, it follows each landing aircraft from the round down.</td></tr>
+<tr><td class="c"><span class="key">ISLAND</span></td><td>A camera on the island. In AUTO mode, it follows each landing aircraft from the round down, or a flight in the overhead break (section 4).</td></tr>
 <tr><td class="c"><span class="key">DECK</span></td><td>The deck cameras: bow bubble, catapult 1, crotch, elevators 1 to 3, corral, waist bubble and junkyard. In the hangar bay: HANGAR FWD and HANGAR AFT at the ends, and HANGAR EL 1 to 4 across from each elevator. The hangar cameras have no AUTO.</td></tr>
 </table>
 <h3>Requirements</h3>
 <ul>
-<li>DCS World 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module.</li>
+<li>DCS World 2.9.33.31054, 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module.</li>
 <li>Windows 10 or Windows 11, 64-bit. The virtual cameras operate on Windows 11 only. (A virtual camera is a video source that OBS, Discord, Teams and Zoom can use as a webcam.)</li>
 <li>The Microsoft Edge WebView2 Runtime. The ILARTS window is built on it. Windows 11 and an up-to-date Windows 10 have it. Without it, ILARTS does not open. It shows a message and offers the download page, <code>developer.microsoft.com/microsoft-edge/webview2</code>. Install the "Evergreen Bootstrapper".</li>
 </ul>
@@ -157,7 +157,7 @@ This decreases the DCS frame rate. A camera stops when no monitor shows it.</div
 <p>ILARTS collects no data. It has no telemetry and no account. ILARTS keeps all of its files on your computer: the recordings, the stills, the settings and the log.
 ILARTS connects to a network only for two things: an RTMP stream that you set up, to the server that you enter, and the check for updates.
 The check for updates asks the public GitHub API for the newest release once a day. It sends no data about you or your computer. You can set it to off (refer to "Update ILARTS" in section 2).</p>
-<p>The log (<code>%LOCALAPPDATA%\ILARTS\ILARTS.log</code>) can show your Windows user name in file paths. It goes to other persons only if you attach it to a problem report.
+<p>The log files (<code>%LOCALAPPDATA%\ILARTS\ILARTS &lt;date&gt; &lt;time&gt;.log</code>) can show your Windows user name in file paths. They go to other persons only if you attach them to a problem report.
 The ILARTS window uses the Microsoft WebView2 runtime. The runtime follows your Windows diagnostic data settings.</p>
 </section>
 
@@ -337,12 +337,24 @@ Drag an edge of the window to change its size.</p>
 <tr><td class="c">Joystick</td><td>Drag to pan and tilt. Hold the left mouse button on the joystick to zoom in. Hold the right mouse button to zoom out. Alternatively, turn the mouse wheel.</td></tr>
 <tr><td class="c"><span class="key">REST</span></td><td>Moves the camera back to its initial view. The camera stays there.</td></tr>
 <tr><td class="c"><span class="key">AUTO</span></td><td>Moves the camera back to its initial view. Then the camera follows the target that the TARGET selector shows.</td></tr>
-<tr><td class="c"><span class="key">TARGET</span></td><td>Selects the target for AUTO: the recovery, the nearest catapult, the active catapult, or catapult 1 to 4.</td></tr>
+<tr><td class="c"><span class="key">TARGET</span></td><td>Selects the target for AUTO: the recovery, the nearest catapult, the active catapult, catapult 1 to 4, or one aircraft of a flight in the overhead break (BREAK LEAD, BREAK DASH 2, BREAK SEC LEAD, BREAK DASH 4).</td></tr>
 <tr><td class="c"><span class="key">FLIR</span></td><td>Experimental. Shows the infrared (FLIR) picture of DCS for this camera. Push again for the normal picture. The key shows only when the setting "FLIR view" is on (section 9).</td></tr>
 </table>
 <p>With the target "recovery", the camera follows each landing aircraft from the round down. It stops when the aircraft taxis out of the wires.
 With a catapult target, it follows the aircraft on the catapult through the launch.</p>
+<p>With a BREAK target, the camera follows a Case I flight that joins the pattern overhead:</p>
+<ol class="steps">
+<li>While the camera waits, it frames the overhead entry: 1 nm behind the stern, at 800 ft.</li>
+<li>The camera picks up the flight in the last 3/4 nm before the stern: at 600 to 1000 ft and 300 to 400 KCAS, with its track within 20&deg; of BRC.</li>
+<li>The camera frames all aircraft of the flight, up to four. It zooms in as far as the flight lets it, so the flight does not become a dot.</li>
+<li>When the first aircraft turns into the break, the camera follows the selected aircraft only: the flight lead, dash 2, the section lead or dash 4. ILARTS finds each position from the echelon right formation. In a smaller flight, the camera follows the last aircraft.</li>
+<li>The camera follows that aircraft through the break, the downwind leg and the approach. It stops when the aircraft taxis out of the wires, or flies past the angled deck after a bolter or a wave-off. Then it frames the overhead entry again.</li>
+</ol>
+<p>With automatic recording on and REC on for the camera, the camera records a file of its own for the flight, from the moment it picks up the flight. The file name is "Break", the date and time, and the aircraft that the camera followed. During this time, the approach recordings do not record that camera.</p>
 <div class="note"><b>NOTE</b>When you move the joystick, AUTO stops. Push AUTO or REST to cancel the manual control.</div>
+<h3>Arresting wires</h3>
+<p>The picture of the island camera shows the four arresting wires of the carrier: WIRE 1 to WIRE 4 at the middle of the right edge. The text is the same as the time and the ship name. When an aircraft catches a wire, a white dot flashes to the left of that wire. The dot stays until the cross-deck pendant is back at the ready position. The wires are part of the picture, so recordings and streams of the island camera show them too.</p>
+<div class="note"><b>NOTE</b>The wires show only on the Nimitz-class carriers (CVN-71 to CVN-75). ILARTS reads the wires from the carrier in DCS. If it cannot, it estimates the wire from the point where the aircraft stopped. The dot then stays until the aircraft has taxied out of the wires.</div>
 <p>The hangar cameras do not follow aircraft. Their PTZ panel has no AUTO and no TARGET: a hangar camera stays where you put it. Rain and snow are never drawn in the hangar.</p>
 <div class="caution"><b>CAUTION</b>A camera in FLIR decreases the DCS frame rate much more than a camera in the normal picture.
 Use FLIR on one camera at a time. Each camera starts in the normal picture when ILARTS starts.</div>
@@ -418,6 +430,7 @@ Files from older ILARTS versions are not deleted. If ILARTS cannot delete more, 
 </ol>
 <p>ILARTS starts each recording just before the aircraft comes into the PLAT picture. It stops a few seconds after the trap, the bolter or the wave-off.
 When aircraft are close together, ILARTS makes one file for each aircraft.</p>
+<p>A camera with a BREAK target records each flight in a file of its own, from the moment it picks up the flight until the aircraft that it follows taxis out of the wires (section 4).</p>
 <p>To record only some approaches, push <span class="key">ACFT</span> until the display shows the selection:</p>
 <table>
 <thead><tr><th>Display</th><th>AUTO records the approaches of</th></tr></thead>
@@ -434,6 +447,7 @@ An example: <code>2026-11-13 21-04-10 Viper Case III (OK) wire 3 PLAT.mp4</code>
 <div class="note"><b>NOTE</b>The LSO grade is available for human pilots, in single player or when you are the host.
 The grade can come a few seconds after the file is saved. ILARTS then changes the file name.
 Without a grade, the name ends with TRAP, BOLTER or WAVE-OFF.</div>
+<p>After a trap, the file name also contains the wire that the aircraft caught, for all aircraft (AI and human, also as a multiplayer client). An example: <code>2026-11-13 21-06-55 Enfield 1-2 Case I TRAP wire 2 PLAT.mp4</code>.</p>
 <p>A pass recording is approximately 1 minute and less than 20 MB. You can send it in Discord.</p>
 <h3>One file for all sources (COMP)</h3>
 <p>Push <span class="key">COMP</span> next to the REC SRC row. When it is lit, each recording, manual or automatic, is one 1920 × 1080 file that shows all the sources in REC SRC.
@@ -648,7 +662,7 @@ or operate incorrectly. These settings are off when you install ILARTS. Use them
 <tr><td>Check for updates</td><td>On</td><td></td><td>Once a day, asks GitHub for a newer version and shows it in the title bar. Refer to section 2.</td></tr>
 <tr><td>Check and repair</td><td></td><td></td><td>REPAIR: refer to section 2.</td></tr>
 <tr><td>DCS permissions</td><td></td><td></td><td>ADD or REMOVE the hook permissions in <code>autoexec.cfg</code>. Refer to section 2.</td></tr>
-<tr><td>Logs</td><td></td><td></td><td>OPEN shows the folder with the log file, <code>ILARTS.log</code>.</td></tr>
+<tr><td>Logs</td><td></td><td></td><td>OPEN shows the folder with the log files. Each DCS session writes a log file with the date and time it started in the name, for example <code>ILARTS 2026-11-29 18-25-08.log</code>. ILARTS keeps the 30 newest log files.</td></tr>
 <tr><td>Experimental</td><td>FLIR view ⚠</td><td>Off</td><td></td><td>Shows the FLIR key on the PTZ panel of each camera. Refer to section 4 and the caution below.</td></tr>
 <tr><td rowspan="2">Window</td><td>Start with DCS</td><td>On</td><td></td><td>Opens ILARTS when a mission starts, if it is not open.</td></tr>
 <tr><td>Anti-aliasing</td><td>On</td><td></td><td>Makes the edges in the camera pictures smooth.</td></tr>
@@ -661,7 +675,7 @@ or operate incorrectly. These settings are off when you install ILARTS. Use them
 <tr><td class="mono">{time}</td><td>Time (HH-MM-SS)</td><td class="mono">{wire}</td><td>Wire caught</td></tr>
 <tr><td class="mono">{callsign}</td><td>Callsign, or the pilot</td><td class="mono">{board}</td><td>Board number</td></tr>
 <tr><td class="mono">{case}</td><td>Recovery case (I, II, III)</td><td class="mono">{type}</td><td>Aircraft type</td></tr>
-<tr><td class="mono">{grade}</td><td>LSO grade and wire, or the result</td><td class="mono">{pilot}</td><td>Pilot</td></tr>
+<tr><td class="mono">{grade}</td><td>LSO grade and wire, or the result (with the wire after a trap)</td><td class="mono">{pilot}</td><td>Pilot</td></tr>
 <tr><td class="mono">{carrier}</td><td>Carrier</td><td class="mono">{pass}</td><td>Pass number</td></tr>
 </table>
 <h3>Settings file</h3>
@@ -740,7 +754,7 @@ or operate incorrectly. These settings are off when you install ILARTS. Use them
 <tr><td>ILARTS shows "The console stopped working" and closes.</td><td>The WebView2 runtime stopped.</td><td>Start ILARTS again. If the problem continues, click YES and install the runtime again from the download page.</td></tr>
 </table>
 <p>If the problem continues, make a problem report at <code>github.com/Nubs-dev/DCS-ILARTS/issues</code>.
-You can also report it in the #ilarts-issues forum on <a href="https://discord.gg/qsjedwKHNr"><code>Discord</code></a>. Give the ILARTS version (SETTINGS &gt; Installation &gt; Version) and attach the log file: <code>%LOCALAPPDATA%\ILARTS\ILARTS.log</code>. To find it, click SETTINGS &gt; Installation &gt; Logs &gt; <span class="key">OPEN</span>.
+You can also report it in the #ilarts-issues forum on <a href="https://discord.gg/qsjedwKHNr"><code>Discord</code></a>. Give the ILARTS version (SETTINGS &gt; Installation &gt; Version) and attach the log file of the session with the problem: <code>%LOCALAPPDATA%\ILARTS\ILARTS &lt;date&gt; &lt;time&gt;.log</code>. To find it, click SETTINGS &gt; Installation &gt; Logs &gt; <span class="key">OPEN</span>.
 The camera component has its own log: <code>%ProgramData%\DCS ILARTS\ILARTSCam.log</code>.</p>
 </section>
 

@@ -2,7 +2,9 @@
 // Each build's code fingerprints (tools/gen_compat.py). Included by compat.cpp inside its namespace.
 #include "compat/sigs_2_9_31_29434.inc"
 #include "compat/sigs_2_9_32_30490.inc"
+#include "compat/sigs_2_9_33_31054.inc"
 const BuildSigs kBuildSigs[] = {
     {"2.9.31.29434", sigs_2_9_31_29434::kSigs, _countof(sigs_2_9_31_29434::kSigs)},
     {"2.9.32.30490", sigs_2_9_32_30490::kSigs, _countof(sigs_2_9_32_30490::kSigs)},
+    {"2.9.33.31054", sigs_2_9_33_31054::kSigs, _countof(sigs_2_9_33_31054::kSigs)},
 };

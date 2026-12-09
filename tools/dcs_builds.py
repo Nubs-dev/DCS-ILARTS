@@ -231,6 +231,29 @@ BUILDS = {
         trShipPosition=0x13CAD0, edShapePosition=0x10A20,
         exeGlobalViewVtbl=0x138EDC0, exeLsoGetter=0xE1F810,  # both from the first run's log (2026-11-29 15:12)
     ),
+    # Ported 2026-12-09 (docs/FINDINGS.md "Port to DCS 2.9.33.31054"): a relink. Every Visualizer.dll address is the
+    # same; its import table was reordered, so five fingerprints that read imports changed bytes. Only the Weather.dll
+    # rain share code and DCS.exe moved.
+    '2.9.33.31054': dict(
+        COMMON,
+        visPlatSetup=0xBD330, visPlatSetupRet=0xBD385, visPlatOverlay=0xBC5C0, visHullFn=0xCF150, visHullSite=0xCF184,
+        visHullRefresh=0xCF293, visObjMatrix=0x125EC0, visMapSite=0x199D2F, visMapAfterCall=0x199D6D,
+        visSearchFn=0x19F8C0, visEnforceMfd=0x194230, visSmrgVtbl=0x242188, visExtraCallSite=0x19129E,
+        visExtraCall=0x1912C1, visDescAssign=0x185040, visDescDtor=0xBC100, visDescCtor=0xBBD80,
+        visDescSlots=0x2E27A8, visFrameTime=0x2E1738, visFrameStep=0x2E1748, visMainCam=0x2E1750, visMapCam=0x2D8710,
+        visGatePtr=0x2E1928, visSearchFlag=0x2EA03C, visMeteoCam=0x19978F, visGraphObjVtbl=0x23BF18,
+        visCollectThunk=0x1D4EB3, visCollectIat=0x22E368, visRainVtbl=0x23BBF0, visRainSlot0=0xA3C60,
+        visRainDraw=0xC9FD0, visRainDrawIat=0x22E0B0, visProvVtbl=0x23BBA8, visProvSlot0=0xC9B30,
+        visProvCollect=0xC9C70, visProvRainCall=0xC9E15, visProvSnowCall=0xC9E3A, visProvTypes=0xC9DC0,
+        visProvBuild=0xC9E5C, visProvSnow=0xC9ECB, visProvInit=0xC9C26,
+        ngLodsVtbl=0x5A018, ngParse=0x3E360, ngParseParams=0x3E5D5, ngParseWalk=0x3EC9B, ngFetchCallSite=0x3DE8E,
+        ngFetchCall=0x3DF14, ngFetch=0x37980, ngFetchCopy=0x379E1, ngGetName=0x41FB0, ngSlotsInit=0x36EA0,
+        ngLodCtor=0x3BE33, ngFirstLod=0x42AE1, ngUpdateTextures=0x37BF0, ngReloadReset=0x38770,
+        ngCookieClone=0x36670,
+        trShipPosition=0x13CAD0, edShapePosition=0x10A20,
+        wxRainShare=0x174AC,
+        exeGlobalViewVtbl=0x138FE10, exeLsoGetter=0xE20940,  # from the first runs' logs (2026-12-09 14:07, 14:27)
+    ),
 }
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')

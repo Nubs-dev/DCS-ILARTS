@@ -109,7 +109,13 @@ The PLAT starts with the mission without opening the LSO view (a synthetic copy 
 camera, `src/plat_cam.h`), on the carrier nearest your camera. Choose another carrier in the
 viewer's CARRIER list or with N / Shift+N; visiting an LSO station selects that station's carrier.
 Until DCS's own PLAT overlay exists (first station visit) the viewer draws the overlay text itself, and
-it draws the LSO station screen (feed LSO 1) itself as well, from DCS's own layout, atlas and fonts.
+it draws the LSO station screen (feed LSO 1) itself as well, from DCS's own layout, atlas and fonts. In the
+pipeline picture (the default) the viewer always draws the PLAT text from the hook's values (`ViewerText`): that
+picture is rebuilt from the HDR image, which has no text, and DCS's text taken back out of LSOFRAME (`symCover`,
+now only for Off / Levels with DCS's overlay present) was lost wherever it was as dark as the deck behind it. The
+viewer's text has a faint 2 px halo in the other colour (`ovlMix`): black around the white night ink, light grey around
+the black day ink, also around the crosshair. It fades out (coverage `kOvlHaloInner` next to the ink, `kOvlHaloOuter`
+beyond) and is drawn at `kHaloOpacity` (0.6): the real PLAT has no outline, and a solid one looked too stark.
 
 This copies the DLL to `Saved Games\DCS\Mods\tech\ILARTS\bin\` and the hook to
 `Saved Games\DCS\Scripts\Hooks\ILARTS-hook.lua` (and removes an install under the old name, LSODiagnostic). In a single-player mission the hook
@@ -200,7 +206,12 @@ tooltips and the monitors' messages can have several lines.
 
 **Keys.** The defaults below; `[keys]` in the ini (SETTINGS > Keyboard) rebinds them (`kKeyActions`). The source keys,
 the numeric keypad's + / -, Ctrl + a preset's key and the replay's keys are fixed. Settings are saved in
-`build\Release\ILARTS.ini` (an old lso_viewer.ini is copied over once).
+`build\Release\ILARTS.ini` (an old lso_viewer.ini is copied over once). Each `WritePrivateProfileString` rewrites the
+whole file (~9 ms), on the viewer's loop: the levels and settings saves go through `IniPut`, which skips a value it
+already wrote, and the levels knobs, the CCTV strength knob and the level keys save only once they have rested 0.6 s
+(`SaveSoon` / `SaveTick`, flushed by any other `Changed()` and at exit). Saving on every mouse move held the loop
+~140 ms per step and the feeds fell from 50 to 8 FPS while a knob turned. The page sends a knob's value at most once a
+frame. The test log's `analysis` lines carry the PLAT's `fps` and the frames `drawn` per line, to check this.
 
 | Key | Control |
 |---|---|
@@ -298,7 +309,43 @@ Each enabled camera is a feed of its own and is recorded in the background on it
 engine, black box), so a pass yields `<name>.mp4` and `<name> ISLAND.mp4`. A camera with `track = true` (the
 island camera) follows the landing aircraft from the round down until, trapped, it starts taxiing out of the wires
 (it stopped on deck and has since moved 3 m forward or sideways; the wire's pull-back does not count), it leaves
-the landing area without stopping, or it climbs 50 ft above the deck. Far from the carrier (main camera beyond 70 km) every view at the carrier - PLAT and extra
+the landing area without stopping, or it climbs 50 ft above the deck. The hook logs what each rendering camera
+follows whenever that changes (`EXTRACAM ISLAND follows the recovery` / `nothing (AUTO off)` ...), and each pass
+picked up at the round down says which cameras follow the recovery.
+
+Overhead break (targets 9..12, `src/break_track.h`, one `brk::Tracker` per camera in the DLL: `ExtraCamsBreak`, Lua
+`diag.extra_cam('break', i, sel, modelTime, la0, la1, lw, list)` every feed tick, `sel` 0 = reset): while a camera
+has a BREAK target the hook's queries add `brk` (airborne airplanes within 11 km and 1500 m, and on-deck ones within
+800 m that move or are in the landing area: `name|al|lat|ht|air|relspeed|shown name`, names %-encoded; hosted from
+FEED_QUERY, as a client from the export objects). The tracker turns them into the carrier's axes (as cameraTrack),
+takes velocities from successive samples and, while it waits, aims at the overhead entry (1 nm behind the stern, 800
+ft, 300 m to starboard, 350 m either side in the picture). It acquires a flight in the last 3/4 nm before the stern
+(x -165; -400..2400 m to starboard, 600..1000 ft, 300..400 KCAS from the list's true airspeed and the ISA density, its
+ground track within 20 deg of BRC, for 1 s), with up to 4 airplanes within 900 m on the same heading. The list adds
+each airplane's true airspeed (hosted: `atmosphere.getWind` at it; client: the mission's ground wind) and its track
+minus the ship's heading. A jump of the aim point to another target (entry, flight, aircraft) restarts the DLL's
+velocity estimate (`cut`). When the tracking ends the camera goes back to the entry. It frames them (aim at the middle of
+their extent, field of view from their offsets seen from the camera x 1.35, each with 16 m around it, never under
+one aircraft 70 m wide, 2.5 deg .. the rest view's), orders them as echelon right (right of + behind the run-in
+course, lead first) until one turns 25 deg off the course, then follows the selected position (a smaller flight:
+the last one) with the field of view of 70 m at its distance, until it taxis out of the wires or of the landing
+area, is past `la1` in the air after touching down or crossing the ramp low (bolter / wave-off), is gone for 3 s or
+after 420 s; a flight 2.5 nm ahead without a break, or 150 s without one, ends it too. Members are not acquired
+again for 90 s. The DLL aims with `ExtraCamsTrackAim`: the camera's automatic aim (`AutoAim`, src/ptz.h, shared
+with the offline test) then tilts and zooms as well (tilt eased in ~0.25 s at up to 40 deg/s, zoom eased in log in
+~0.6 s, never under 2 deg), pans both ways and shrinks the pan deadband to 15% of the picture. `Header::follow[p]`
+(v11) carries the state (0 waiting, 1 framing, 2 following), the aircraft followed and a sequence number per flight
+acquired; the viewer (`BreakTick`) starts a recording of that camera alone at each new one (automatic mode, the
+camera's REC on: `RecStartBreak`, "Break <date> <time> <aircraft> <CAMERA>.mp4", at most 480 s) and stops it after
+the post-roll once the state is 0; pass recordings leave out a channel a break recording holds (`BreakHolds`).
+`break_track_test` (tools/break_track_test.cpp) flies simulated Case I flights past the island camera: a 4-ship
+acquired at the initial and framed, each position followed after the break through the trap until it taxis out of
+the wires, the positions taken from the formation (names shuffled), a 2-ship with DASH 4 selected, a flight that does
+not break, two flights in turn, what must not be acquired (a Case III straight-in, an aircraft outbound, a flight first
+seen past the stern, too slow or too high), the camera head at 60 frames a second from the 10 Hz aim points (the flight
+and then the followed aircraft in the picture), and the list format.
+
+Far from the carrier (main camera beyond 70 km) every view at the carrier - PLAT and extra
 cameras - is rendered against one shared origin next to the PLAT camera (plat_origin.cpp): DCS shares an
 object's placement between the views of a frame, so they must all use the same one.
 
@@ -594,7 +641,11 @@ Camera tuning end to end (scratch copy, its own mapping and `LOCALAPPDATA`): a s
 copied <line>`.
 
 With `--passes`, pass n is under way from 6 + 8 (n - 1) s for 4 s. With `--test-log`, the viewer logs each new pass as
-`auto pass <id> flags <f> own <o> filter <filter>: record|skip`.
+`auto pass <id> flags <f> own <o> filter <filter>: record|skip`. `--follow S:D[:who]` (with `--cams`) makes ISLAND
+follow the overhead break (`Header::follow[0]`): a flight acquired at S s, the break at S + D/2 (who), the end at
+S + D. `--sym day|night|dcs-day` publishes PLAT text values (`Header::sym`; dcs-day: DCS's own overlay present) that
+change every second. With `--test-auto --test-cam 1`, `--follow 6:20:NAME --passes 1:7` gives a `Break ... NAME
+ISLAND.mp4` and a pass recording without ISLAND.
 
 The viewer's hidden test switches (`--test-record S`, `--test-replay`, `--test-auto`, `--test-run S`,
 `--test-keys "t:key,..."`, `--test-cam mask`, `--test-stream`, `--test-log file`) drive it against a
@@ -701,6 +752,28 @@ ILARTS writes it at once): without that the last stage showed 0 encoded frames. 
 `hidden`, its `.lamp`'s computed opacity over a second for the flashing). Run it in the scratch copy (renamed
 `kMappingName`, `LOCALAPPDATA` pointed at a scratch folder, which also takes the report).
 
+### Arresting wires (protocol v12)
+
+Nimitz-class carriers have their four wires on draw arguments 141..144 (`GT.animation_arguments.arresting_wires` in
+CoreMods/tech/USS_Nimitz/Database). They only show or hide the wire's static geometry (range -1 .. 1; negative or 1.0
+hides): DCS hides the caught wire while it draws the dynamic wire to the hook and shows it again once that one is back
+at the ready position. own_canopy.cpp's NGModel parse wrapper already reads every object's
+arguments; for an object seen by one of ILARTS's views whose model name contains the chosen carrier's type
+(`Nimitz_CVN_71`, decided once per model and `WiresWatch`) it hands arguments 141..144 to src/arresting_wires.cpp
+(`WiresNote`, any thread; first sighting logged as `WIRES carrier model ...`). The hook polls `diag.wires()` every feed
+tick (`mask age_ms v1..v4 model`, "none" after 2 s without a parse); `wires::WireState` (src/wires.h) marks a hidden
+wire out (`WIRES out of the ready position (hidden for the dynamic wire): ...` on each change). In the hook (`wiresTick`, after `passTick`) a wire newly out goes to the pass on deck (touched in the last
+6 s) or one that ended in a trap in the last 4 s: `c.wire` (Supercarrier's `WIRE# n` from its grade wins and a
+disagreement is logged), so the viewer's file name ends `TRAP wire n` (`PassFileName`). Without readings for 5 s
+(own-canopy hook off, ...) a trap's aircraft stays in `trackIds` until it stops and the wire is estimated from its
+stop along the landing axis (up to 1.5 m wire 1, 13 m wire 2, 27 m wire 3, beyond wire 4), lit until it has moved 3 m
+and 8 s more. `wires_valid` (1 animation, 2 estimate, 0 none / not Nimitz) and `wires_lit` go out with the symbology
+lines into `Header::wires`; the ISLAND camera shows them as WIRE 1..WIRE 4 on its right edge, vertically centred (the four corners hold the time, ship, name and REC), with a dot flashing at 1 Hz left of each lit wire. In the window it is the monitor's burned-in text (the console's monitor `wires`, the lit mask, only for ISLAND with wires known; `.burn` like the time and ship, 15 px). Recorded pictures (recordings, stills, streams) get the same from `WireOvlDraw` (`DrawFeed` with `recording`): Consolas bold, sized in proportion to the burned-in text on a 560 px monitor, white with a blurred dark shadow, rendered by GDI at the pixel size used (a texture per picture height, four kept) and uploaded premultiplied. Offline: `wires_test` (the hide rule, the watch
+and model match, poll and staleness) and `hook_test <DCS folder> deploy\Scripts\Hooks\ILARTS-hook.lua
+tools\hook_wires_test.lua`, which runs the hook's wire section in DCS's own lua.dll with mocks (the section between
+two marker lines of the test file; any hook section can be tested the same way). `share_selftest --wires` lights
+wires 1-4 in turn (3 s each) and its `--passes` traps catch wire 3.
+
 ### Shared pictures: the ring (protocol v10)
 
 `src/share_ring.h`, used by src/share.cpp, the viewer and share_selftest: each target is a ring of `kRing` (5)
@@ -772,7 +845,9 @@ python tools\find_moved.py "C:\Program Files\Eagle Dynamics\DCS World"   # where
 `find_moved.py` searches each fingerprint with its displacements and relocated bytes as wildcards. Found once =
 the same code at a new place; from those places, the calls and globals inside them, the exports and the vtables
 whose code slots it found, it prints a proposed `BUILDS` row (None = find by hand, e.g. with the fingerprints'
-code around each in the old build's `.inc`). `--from <build>` starts from an older row (a check of the tool:
+code around each in the old build's `.inc`). A vtable none of whose slots is in code it found is taken where all its
+slots still hold the old addresses. A field no fingerprint covers gets the shift of its nearest found fields in the
+same module (both sides equal, or one within 0x100 bytes), marked `from its neighbours`: check those by hand. `--from <build>` starts from an older row (a check of the tool:
 from 2.9.31.29434 it reproduces the 2.9.32.30490 row). NONE for a fingerprint means the code itself changed:
 compare the function by hand (docs/FINDINGS.md, "Port to DCS 2.9.32.30490"). Then:
 
@@ -956,11 +1031,16 @@ ILARTS.exe --test-run 9 --test-offscreen --test-log <file> --test-script <file> 
 The DLL writes:
 
 ```text
-%LOCALAPPDATA%\ILARTS\ILARTS.log
+%LOCALAPPDATA%\ILARTS\ILARTS <date> <time>.log      (e.g. ILARTS 2026-11-29 18-25-08.log)
 ```
 
 The log is UTF-8, one timestamped line per entry, mirrored to `OutputDebugString` (viewable live with
-Sysinternals DebugView). A log over 5 MB is renamed to `ILARTS.old.log` when it is next opened. With
+Sysinternals DebugView). One log per DCS process (`src/common.cpp`): the first `OpenLog` names it after the local
+date and time (" 2", " 3" ... if the name is taken), and the process keeps that file across close / open. A log over
+5 MB is continued in a new file (a new time) the next time it is opened. After a new file is made, only the 30 newest
+`ILARTS ????-??-?? ??-??-??*.log` files are kept (by name; the one in use never goes); the old `ILARTS.log` and
+other files are left alone. `log_test <scratch folder>` (tools/log_test.cpp) checks the name, the same file across
+close / open, the pruning and the 5 MB continuation, with LOCALAPPDATA pointed at the scratch folder. With
 the hook's `VERBOSE = false` (the default) it holds installs, errors, state changes, compat results and
 passes; `VERBOSE = true` adds the per-second statistics, dumps, the globalView call counting (`VIEWCALLS`,
 installed only when the mission starts with it on) and the original read-only pass, which
@@ -973,5 +1053,5 @@ contains:
   `edSupercarrier.dll`
 - Addresses of selected DX11 methods, explicitly without calling them
 
-Please send back `ILARTS.log` if the DLL runs. If it reports a missing module,
+Please send back the session's log if the DLL runs. If it reports a missing module,
 that is useful too; it may indicate the module names or load timing differ in your build.

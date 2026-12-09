@@ -130,4 +130,67 @@ inline void PanStep(PanState& s, double target, double deadband, double rate, do
     s.pan += s.rate * dt;
 }
 
+// Tracking a target that will outrun the pan head (PanAhead): how far ahead its course is followed (s), and how far
+// off, as a share of half the picture's width, it may get before a move must be under way. Tuned offline on traps past
+// the island camera (48 deg, 60 deg/s, 0.3 s ramp): the aircraft stays within ~13 deg right / ~19 deg left of the aim
+// (24 deg = the edge); before, it reached ~37 deg as it passed the island.
+constexpr double kAheadS = 1.0, kOutrun = 0.6;
+// Following with tilt and zoom (the overhead break): the tilt eases onto the aircraft in ~0.25 s at up to kTrackTilt; the
+// zoom eases (in log) in ~0.6 s, never narrower than kTrackMinFov; the pan's deadband is at most kTrackDead of the picture.
+constexpr double kTrackTilt = 40 * 3.14159265358979323846 / 180, kTrackMinFov = 2 * 3.14159265358979323846 / 180, kTrackDead = 0.15;
+
+// What the camera follows: a target at p (carrier's axes) moving at v, the sample age (s) seconds old; free = tilt and
+// zoom follow too (fov: the horizontal field of view wanted, rad), else the camera only pans.
+struct AimTarget {
+    bool on = false, free = false;
+    double p[3] = {}, v[3] = {};
+    double age = 0, fov = 0;
+};
+struct AimCamera {
+    double pos[3] = {};
+    double restPan = 0, restTilt = 0, restFov = 1;  // rad
+    double panRate = 1, panRamp = 0.3, panDeadband = 0.14;
+    int panOnly = 0;
+};
+
+// One frame (dt s) of the camera's automatic aim: pan (ptz motion), tilt and field of view (rad). Without a target it
+// returns to its rest view; tracking pans toward the target (tilt and zoom at rest); following freely, the tilt and
+// zoom follow too, the pan both ways with a deadband that shrinks with the zoom.
+inline void AutoAim(PanState& pan, double& tilt, double& fov, const AimCamera& c, const AimTarget& t, double dt) {
+    double targetPan = c.restPan;
+    PanAhead ahead;
+    const bool free = t.on && t.free;
+    double wantTilt = c.restTilt, wantFov = c.restFov;
+    if (t.on) {
+        const double lead = std::min(t.age, 0.5);
+        const double tx = t.p[0] + t.v[0] * lead - c.pos[0], tz = t.p[2] + t.v[2] * lead - c.pos[2];
+        const double ty = t.p[1] + t.v[1] * lead - c.pos[1];
+        if (free) wantFov = std::min(c.restFov, std::max(kTrackMinFov, t.fov));
+        if (tx * tx + tz * tz > 1.0) {
+            const double kD = 3.14159265358979323846 / 180;
+            targetPan = std::atan2(tz, tx);
+            if (free) wantTilt = std::min(80 * kD, std::max(-70 * kD, std::atan2(ty, std::sqrt(tx * tx + tz * tz))));
+            // where it is heading over the next second (constant velocity), and how far off it may get before a move
+            // must already be under way: kOutrun of the half picture
+            ahead.n = static_cast<int>(kAheadS / ahead.step + 0.5);
+            for (int k = 0; k < ahead.n; ++k) {
+                const double s = (k + 1) * ahead.step;
+                ahead.bearing[k] = std::atan2(tz + t.v[2] * s, tx + t.v[0] * s);
+            }
+            ahead.outrun = kOutrun * (free ? fov : c.restFov) / 2;
+        }
+    }
+    const double dead = !t.on ? 0.0 : free ? std::min(c.panDeadband, kTrackDead * fov) : c.panDeadband;
+    PanStep(pan, targetPan, dead, c.panRate, c.panRamp, dt, t.on && !free ? c.panOnly : 0, ahead.n > 0 ? &ahead : nullptr);
+    if (free) {
+        const double step = (wantTilt - tilt) * std::min(1.0, dt / 0.25);
+        tilt += std::min(kTrackTilt * dt, std::max(-kTrackTilt * dt, step));
+        fov = std::exp(std::log(fov) + (std::log(wantFov) - std::log(fov)) * std::min(1.0, dt / 0.6));
+    } else {
+        const double k = std::min(1.0, dt / 0.4);  // tilt and zoom ease back to the rest view
+        tilt += (c.restTilt - tilt) * k;
+        fov += (c.restFov - fov) * k;
+    }
+}
+
 }  // namespace lsodiag

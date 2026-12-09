@@ -10,11 +10,13 @@ namespace lsoshare {
 
 constexpr wchar_t kMappingName[] = L"Local\\ILARTS_Share";
 constexpr uint32_t kMagic = 0x534F534C;  // "LSOS"
-constexpr uint32_t kVersion = 10;  // 2: compat and pass blocks, 3: several passes, 4: cameras, grades, mishaps, 5: camera PTZ, 6: camera views,
+constexpr uint32_t kVersion = 12;  // 2: compat and pass blocks, 3: several passes, 4: cameras, grades, mishaps, 5: camera PTZ, 6: camera views,
                                   // 7: 6 cameras / 16 targets (the deck camera's render slots),
                                   // 8: whose passes (auto recording filter), mission name
                                   // 9: each camera's pose (the viewer's camera tuning panel)
                                   // 10: a ring of copies per target instead of the keyed mutex (rings[])
+                                  // 11: what each camera follows in the overhead break (follow[]), track targets 9..12
+                                  // 12: the arresting wires out of the ready position (wires)
 constexpr int kMaxTargets = 16;  // 4 of the PLAT and the station, then 2 per camera (LDR, HDR)
 constexpr int kMaxCameras = 6;   // ISLAND and the deck camera's render slots
 constexpr char kViewHangar = 'H';  // CameraViews::names[k][23]: a hangar deck position (it never tracks)
@@ -181,7 +183,8 @@ struct Header {
         int32_t pictureType;
         // What the camera follows automatically (the viewer; the hook reads it): 0 = the camera's own setting,
         // 1 = nothing (it stays at rest), 2 = the recovery (landing area), 3 = the catapult nearest it,
-        // 4 = the active catapult, 5..8 = catapult 1..4.
+        // 4 = the active catapult, 5..8 = catapult 1..4, 9..12 (v11) = the overhead break: the flight lead,
+        // dash 2, section lead or dash 4 of a flight (src/break_track.h).
         int32_t trackMode;
     } ptz[kMaxCameras];
     // What each camera does (the DLL, every frame it renders): degrees off its rest view, zoom factor (rest field
@@ -241,6 +244,26 @@ struct Header {
         volatile LONG latest;
         volatile LONG state[5];
     } rings[kMaxTargets];
+
+    // Version 11 ---------------------------------------------------------------------------------------
+    // What a camera following the overhead break (trackMode 9..12) is doing (the DLL, ~10 times a second): state 0 =
+    // waiting for a flight, 1 = framing a flight it acquired at the initial, 2 = following one aircraft of it after the
+    // break; seq increments with each flight acquired (the viewer's automatic recording starts its file then);
+    // who = the aircraft followed (UTF-8, "" until the break).
+    struct CameraFollow {
+        volatile LONG seq;
+        int32_t state;
+        char who[32];
+    } follow[kMaxCameras];
+
+    // Version 12 ---------------------------------------------------------------------------------------
+    // The PLAT carrier's arresting wires (the hook, with sym): lit bit i = wire i + 1 is out of the ready position (from
+    // the moment an aircraft caught it until the pendant is retracted). valid: 0 = not known (no hook data, not a
+    // Nimitz-class carrier), 1 = from the carrier's wire animation, 2 = estimated from where each trap stopped.
+    struct Wires {
+        uint32_t valid;
+        uint32_t lit;
+    } wires;
 };
 
 constexpr uint32_t kPassOwn = 1, kPassSection = 2, kPassFlight = 4;  // Header::passFlags bits

@@ -117,7 +117,7 @@ void OpenVideoFolder() {
     ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-// SETTINGS > Installation > Logs: where the DLL writes ILARTS.log (src/common.cpp ResolveLogPath: %LOCALAPPDATA%\ILARTS,
+// SETTINGS > Installation > Logs: where the DLL writes its session logs, ILARTS <date> <time>.log (src/common.cpp ResolveLogPath: %LOCALAPPDATA%\ILARTS,
 // else the temp folder). Made if DCS has not run with ILARTS yet.
 std::wstring LogsFolder() {
     wchar_t base[MAX_PATH]{};
@@ -511,7 +511,8 @@ void StorageRequest(unsigned long long extra = 0) {
             store::Reserve rs;
             rs.path = r.paths[i];
             rs.rolling = r.manual;  // no end known: keep 5 minutes free beyond it
-            rs.bytes = static_cast<unsigned long long>(bps * (r.manual ? 300.0 : g_rec.preroll + g_rec.autoMaxS + g_rec.postroll));
+            const double maxS = r.brkCam >= 0 ? RecState::kBreakMaxS : g_rec.autoMaxS;
+            rs.bytes = static_cast<unsigned long long>(bps * (r.manual ? 300.0 : g_rec.preroll + maxS + g_rec.postroll));
             j.reserves.push_back(rs);
         }
     const std::wstring session = SessionFolder(false);

@@ -1,5 +1,6 @@
 #include "extra_cams.h"
 
+#include "break_track.h"
 #include "common.h"
 #include "compat.h"
 #include "dcs_build.h"
@@ -53,6 +54,10 @@ struct Track {
     double p[3] = {}, v[3] = {};
     double modelT = -1;  // the sample's model time (velocity from successive samples)
     double recv = 0;     // video::Now-like clock (QPC s) when it arrived
+    // ExtraCamsTrackAim (the overhead break): tilt and zoom follow too, the pan both ways with a deadband that
+    // shrinks with the zoom; fov = the horizontal field of view wanted (rad)
+    bool free = false;
+    double fov = 0;
 };
 Track g_track[kExtraCams];
 // Aim state per camera (view setup thread only). The camera is a PTZ camera that only pans while it tracks: its
@@ -61,11 +66,6 @@ Track g_track[kExtraCams];
 // when zoomed in), zoom by up to kManZoom e-folds per second. Moving the stick takes the camera off automatic
 // tracking until the viewer's reset; after the reset pan returns as when tracking ends, tilt and zoom ease back.
 constexpr double kManPan = 45 * 3.14159265358979323846 / 180, kManTilt = 30 * 3.14159265358979323846 / 180, kManZoom = 0.9;
-// Tracking a target that will outrun the pan head (ptz.h PanAhead): how far ahead its course is followed (s),
-// and how far off, as a share of half the picture's width, it may get before a move must be under way. Tuned
-// offline on traps past the island camera (48 deg, 60 deg/s, 0.3 s ramp): the aircraft stays within ~13 deg
-// right / ~19 deg left of the aim (24 deg = the edge); before, it reached ~37 deg as it passed the island.
-constexpr double kAheadS = 1.0, kOutrun = 0.6;
 struct Aim {
     bool init = false;
     PanState pan;
@@ -264,28 +264,15 @@ void Inject(const void* platDesc, unsigned mask) {
             a.tilt = std::min(45 * kDeg, std::max(-70 * kDeg, a.tilt + jt * fabs(jt) * kManTilt * slow * dt));
             a.fov = std::min(std::min(c.fov * 1.6, 100 * kDeg), std::max(2 * kDeg, a.fov * exp(-jz * kManZoom * dt)));
         } else {
-            double targetPan = restPan;
-            PanAhead ahead;
-            if (tracking) {
-                const double lead = std::min(age, 0.5);
-                const double tx = tr.p[0] + tr.v[0] * lead - c.pos[0], tz = tr.p[2] + tr.v[2] * lead - c.pos[2];
-                if (tx * tx + tz * tz > 1.0) {
-                    targetPan = atan2(tz, tx);
-                    // where it is heading over the next second (constant velocity), and how far off it may get
-                    // before a move must already be under way: kOutrun of the half picture
-                    ahead.n = static_cast<int>(kAheadS / ahead.step + 0.5);
-                    for (int k = 0; k < ahead.n; ++k) {
-                        const double t = (k + 1) * ahead.step;
-                        ahead.bearing[k] = atan2(tz + tr.v[2] * t, tx + tr.v[0] * t);
-                    }
-                    ahead.outrun = kOutrun * c.fov / 2;
-                }
-            }
-            PanStep(a.pan, targetPan, tracking ? c.panDeadband : 0.0, c.panRate, c.panRamp, dt, tracking ? c.panOnly : 0,
-                    ahead.n > 0 ? &ahead : nullptr);
-            const double k = std::min(1.0, dt / 0.4);  // tilt and zoom ease back to the rest view
-            a.tilt += (restTilt - a.tilt) * k;
-            a.fov += (c.fov - a.fov) * k;
+            AimTarget at;
+            at.on = tracking, at.free = tracking && tr.free, at.age = age, at.fov = tr.fov;
+            memcpy(at.p, tr.p, sizeof(at.p));
+            memcpy(at.v, tr.v, sizeof(at.v));
+            AimCamera cam;
+            memcpy(cam.pos, c.pos, sizeof(cam.pos));
+            cam.restPan = restPan, cam.restTilt = restTilt, cam.restFov = c.fov;
+            cam.panRate = c.panRate, cam.panRamp = c.panRamp, cam.panDeadband = c.panDeadband, cam.panOnly = c.panOnly;
+            AutoAim(a.pan, a.tilt, a.fov, cam, at, dt);
         }
         ShareWritePtzState(i, static_cast<float>(PanWrap(a.pan.pan - restPan) / kDeg), static_cast<float>((a.tilt - restTilt) / kDeg),
                            static_cast<float>(c.fov / a.fov), a.manual);
@@ -541,11 +528,16 @@ bool ExtraCamsCockpitSource(int source) {
            count >= kSlotCount && SafeRead(slots + static_cast<size_t>(source) * kDescSize + kOffValid, &valid, 1) && valid;
 }
 
-void ExtraCamsTrack(int index, const double* p, double modelTime) {
+void ExtraCamsTrack(int index, const double* p, double modelTime) { ExtraCamsTrackAim(index, p, modelTime, 0); }
+
+void ExtraCamsTrackAim(int index, const double* p, double modelTime, double fovDeg, bool cut) {
     if (index < 0 || index >= kExtraCams) return;
     AcquireSRWLockExclusive(&g_lock);
     Track& t = g_track[index];
     const bool was = t.on;
+    if (cut) t.on = false, t.modelT = -1;  // another target: no velocity from the jump to it
+    t.free = p && fovDeg > 0;
+    t.fov = fovDeg * kDeg;
     if (!p) {
         t.on = false;
         t.modelT = -1;
@@ -566,12 +558,54 @@ void ExtraCamsTrack(int index, const double* p, double modelTime) {
         }
         t.on = true;
     }
-    const bool now = t.on;
+    const bool now = t.on, quiet = t.free;  // the overhead break logs its own (ExtraCamsBreak)
     ReleaseSRWLockExclusive(&g_lock);
-    if (was != now) Log("EXTRACAM camera %d: %s", index, now ? "tracking an aircraft" : "back to its rest view");
+    if (was != now && !quiet) Log("EXTRACAM camera %d: %s", index, now ? "tracking an aircraft" : "back to its rest view");
+}
+
+// The overhead break (break_track.h), one tracker per camera, on the Lua thread.
+brk::Tracker g_brk[kExtraCams];
+int g_brkSel[kExtraCams] = {};
+
+std::string ExtraCamsBreak(int index, int sel, double modelTime, const char* list, double la0, double la1, double lw) {
+    if (index < 0 || index >= kExtraCams) return "0|";
+    brk::Tracker& tr = g_brk[index];
+    if (sel < 1 || sel > 4) {  // not (or no longer) this camera's target
+        if (g_brkSel[index]) {
+            if (tr.State()) Log("EXTRACAM camera %d break: tracking ended: another target", index);
+            ExtraCamsTrack(index, nullptr, 0);  // back to its rest view (it watched the overhead entry, or followed)
+            tr.Reset();
+            g_brkSel[index] = 0;
+            ShareSetCameraFollow(index, 0, "", false);
+        }
+        return "0|";
+    }
+    if (g_brkSel[index] != sel) Log("EXTRACAM camera %d break: follows the %s of a flight in the overhead break", index, brk::PositionName(sel));
+    g_brkSel[index] = sel;
+    brk::Camera cam;
+    AcquireSRWLockShared(&g_lock);
+    const Cam c = g_cams[index];
+    ReleaseSRWLockShared(&g_lock);
+    memcpy(cam.pos, c.pos, sizeof(cam.pos));
+    cam.restFovDeg = c.fov / kDeg;
+    cam.aspect = c.aspect;
+    brk::Landing land;
+    land.la0 = la0, land.la1 = la1, land.lw = lw;
+    const int was = tr.State();
+    const brk::Result r = tr.Step(modelTime, brk::Parse(list ? list : ""), sel, cam, land);
+    for (const auto& l : r.log) Log("EXTRACAM camera %d break: %s", index, l.c_str());
+    if (r.cut) {
+        static const char* what[] = {"aimed at the overhead entry, waiting for a flight", "framing the flight", "following the aircraft"};
+        Log("EXTRACAM camera %d break: %s", index, r.aim ? what[std::clamp(r.state, 0, 2)] : "no aim");
+    }
+    if (r.aim) ExtraCamsTrackAim(index, r.p, modelTime, r.fovDeg, r.cut);
+    else if (was || r.cut) ExtraCamsTrack(index, nullptr, 0);
+    ShareSetCameraFollow(index, r.state, r.who.c_str(), r.started);
+    return std::to_string(r.state) + "|" + r.who;
 }
 
 void ExtraCamsRemove() {
+    for (int i = 0; i < kExtraCams; ++i) g_brk[i].Reset(), g_brkSel[i] = 0;
     InterlockedExchange(&g_mask, 0);
     if (!g_installed) return;
     if (WriteRel(g_origRel)) {

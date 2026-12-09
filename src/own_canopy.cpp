@@ -1,5 +1,7 @@
 #include "own_canopy.h"
 
+#include "arresting_wires.h"
+
 #include "common.h"
 #include "compat.h"
 #include "dcs_build.h"
@@ -574,6 +576,35 @@ __declspec(noinline) void LogShared(void* self, void* inst, void* owner, void* s
         slots, owner, inst, name, self, a114, k);
 }
 
+// The PLAT's carrier, parsed for one of ILARTS's views: its wire arguments (141..144) to arresting_wires.cpp. Whether
+// a model is that carrier is decided from its name once per model and watch (a few models per thread).
+void NoteWires(void* self, const float* args, size_t count) {
+    struct Entry {
+        const void* model;
+        long gen;
+        bool match;
+    };
+    thread_local Entry cache[16] = {};
+    thread_local unsigned next = 0;
+    const long gen = WiresGeneration();
+    const Entry* e = nullptr;
+    for (const Entry& c : cache)
+        if (c.model == self && c.gen == gen) e = &c;
+    char name[64];
+    if (!e) {
+        ReadModelName(self, name, sizeof(name));
+        Entry& slot = cache[next++ % 16];
+        slot = {self, gen, WiresModelMatches(name)};
+        e = &slot;
+    }
+    if (!e->match) return;
+    constexpr size_t kN = 145;  // through argument 144
+    float v[kN];
+    if (count < kN || !CopyFloats(v, args, kN)) return;
+    ReadModelName(self, name, sizeof(name));
+    WiresNote(v, kN, name);
+}
+
 void ParseWrap(void* self, void* inst, unsigned n, const void* const* infos, const bool* flags, void** outs, void* sampler,
                const void* pos) {
     if (!g_enabled || n == 0 || !infos || !flags || !outs || !inst || !pos || t_shift)
@@ -613,6 +644,7 @@ void ParseWrap(void* self, void* inst, unsigned n, const void* const* infos, con
         return g_parse(self, inst, n, infos, flags, outs, sampler, pos);
     }
     RaiseMax(&g_maxArgs, static_cast<long>(count));
+    if (k > 0) NoteWires(self, args, count);
     float a114 = 0;
     if (count > kArg && CopyFloats(&a114, args + kArg, 1)) {
         Count(kHas114);
