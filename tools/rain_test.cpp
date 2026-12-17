@@ -1051,8 +1051,9 @@ void TestRealDlls(const std::wstring& dcs) {
     }
     auto vb = reinterpret_cast<unsigned char*>(vis);
     auto eb = reinterpret_cast<unsigned char*>(eff);
-    // The addresses of the installed build (the compatibility check picks it in DCS). Effects2, GraphicsCore,
-    // GraphicsVista and enlight have kept their addresses in every build so far: numbers below are theirs.
+    // The addresses of the installed build (the compatibility check picks it in DCS). Effects2 and
+    // GraphicsVista kept their addresses in every build so far; GraphicsCore (2.9.34: +0x10 from setCloudVolumeTransform
+    // on) and enlight's context restore did not: the numbers below that are not from the row are those of 2.9.34.
     const DcsBuild* build = FindBuild(ModuleVersion(vis));
     printf("  %s\n", ModuleVersion(vis).c_str());
     CHECK(build != nullptr);
@@ -1303,8 +1304,9 @@ void TestRealFar(const std::wstring& dcs) {
     auto eb2 = reinterpret_cast<unsigned char*>(mod[1]);
     auto gb = reinterpret_cast<unsigned char*>(mod[2]);
     auto eb = reinterpret_cast<unsigned char*>(mod[4]);
-    // The addresses of the installed build (the compatibility check picks it in DCS). Effects2, GraphicsCore,
-    // GraphicsVista and enlight have kept their addresses in every build so far: numbers below are theirs.
+    // The addresses of the installed build (the compatibility check picks it in DCS). Effects2 and
+    // GraphicsVista kept their addresses in every build so far; GraphicsCore (2.9.34: +0x10 from setCloudVolumeTransform
+    // on) and enlight's context restore did not: the numbers below that are not from the row are those of 2.9.34.
     const DcsBuild* build = FindBuild(ModuleVersion(mod[0]));
     printf("  %s\n", ModuleVersion(mod[0]).c_str());
     CHECK(build != nullptr);
@@ -1319,7 +1321,7 @@ void TestRealFar(const std::wstring& dcs) {
             int m;
             const char* fn;
             std::vector<uintptr_t> want;
-        } sites[] = {{3, kUpd, {0x1F45F, 0x205A8}}, {4, kUpd, {0x52809}}, {5, kSet, {0x1EE46}}};
+        } sites[] = {{3, kUpd, {0x1F45F, 0x205A8}}, {4, kUpd, {A.enCtxRestore + 6}}, {5, kSet, {0x1EE46}}};
         for (const Site& st : sites) {
             void** slot = IatSlot(mod[st.m], st.fn);
             CHECK(slot != nullptr);
@@ -1341,11 +1343,11 @@ void TestRealFar(const std::wstring& dcs) {
         }
     }
     // GraphicsCore: no internal call of the uploaders or the setter; the only 0x970-byte cPerView uploads (mov r8d,970h
-    // then the buffer's update, call [rax+10h]) are in updateBuffers (+0x19533) and setShadowMatrix (+0x18A9A, which
+    // then the buffer's update, call [rax+10h]) are in updateBuffers (gcUpdUpload + 0x2B) and setShadowMatrix (gcUpdate - 0x136, which
     // only ModelViewer2 imports); the others create the buffers (init, call [rax+78h])
     {
         const size_t n = ImageSize(gb);
-        for (uintptr_t fn : {uintptr_t(0x18BD0), uintptr_t(0x18A20), uintptr_t(0x189D0)})
+        for (uintptr_t fn : {A.gcUpdate, A.gcUpdate - 0x1B0, A.gcSetCloud})
             for (int op : {0xE8, 0xE9}) {
                 const unsigned char o8 = static_cast<unsigned char>(op);
                 CHECK(CountRip(gb, n, &o8, 1, fn, nullptr) == 0);
@@ -1364,10 +1366,10 @@ void TestRealFar(const std::wstring& dcs) {
         printf("  GraphicsCore: 0x970-byte uploads at");
         for (size_t a : at) printf(" +0x%zX", a);
         printf("\n");
-        CHECK(at.size() == 2 && at[0] == 0x18A9A && at[1] == 0x19533);
+        CHECK(at.size() == 2 && at[0] == A.gcUpdate - 0x136 && at[1] == A.gcUpdUpload + 0x2B);
         // updateBuffers writes nothing into the cloud volume fields (cPerView +0x6B0 .. +0x6CB) but +0x6BC (gMipLevelBias)
         std::vector<uint32_t> disps;
-        for (uintptr_t o = 0x18BD0 + 1; o + 4 <= 0x195BF; ++o) {
+        for (uintptr_t o = A.gcUpdate + 1; o + 4 <= A.gcUpdate + 0x9EF; ++o) {
             uint32_t d = 0;
             memcpy(&d, gb + o, 4);
             if (d >= 0x6B0 && d < 0x6CC && (gb[o - 1] & 0xC7) == 0x87) disps.push_back(d);
@@ -1401,7 +1403,7 @@ void TestRealFar(const std::wstring& dcs) {
     void** s0 = IatSlot(mod[3], kUpd);
     void** s1 = IatSlot(mod[4], kUpd);
     void* upd = reinterpret_cast<void*>(GetProcAddress(mod[2], kUpd));
-    CHECK(upd == gb + 0x18BD0 && s0 && s1);
+    CHECK(upd == gb + A.gcUpdate && s0 && s1);
     if (!(upd && s0 && s1)) {
         for (HMODULE m : mod) FreeLibrary(m);
         return;

@@ -95,7 +95,8 @@ void TestTable() {
     CHECK(NewestBuild() == &b[n - 1]);
     CHECK(&ActiveBuild() == NewestBuild());
     CHECK(SupportedBuilds().find("2.9.31.29434") != std::string::npos && SupportedBuilds().find("2.9.32.30490") != std::string::npos &&
-          SupportedBuilds().find("2.9.33.31054") != std::string::npos);
+          SupportedBuilds().find("2.9.33.31054") != std::string::npos &&
+          SupportedBuilds().find("2.9.34.31370") != std::string::npos);
     CHECK(FindBuild("2.9.30.0") == nullptr);
     CHECK(At("Visualizer.dll", 0x1912C1) == "Visualizer+0x1912C1" && At("", 0x10) == "+0x10");
 }
@@ -382,15 +383,24 @@ void TestPatches() {
     int n = 0;
     const DcsBuild* all = DcsBuilds(&n);
     for (int i = 0; i < n; ++i) {
-        if (&all[i] == b || (all[i].a.visMapSite == b->a.visMapSite && all[i].a.visGatePtr == b->a.visGatePtr)) continue;
+        if (&all[i] == b) continue;
+        // A patch whose addresses are the same in the other build is the same code, so it installs (2.9.34 moved the
+        // map object search but not the hull refresh).
+        const bool sameMap = all[i].a.visMapSite == b->a.visMapSite && all[i].a.visGatePtr == b->a.visGatePtr;
+        const bool sameHull = all[i].a.visHullSite == b->a.visHullSite && all[i].a.visHullRefresh == b->a.visHullRefresh;
+        if (sameMap && sameHull) continue;
         CompatTestReset(all[i].version);
         CompatCheck();
-        const std::string why = MapObjectsInstall();
-        printf("  map objects with %s's addresses: %s\n", all[i].version, why.c_str());
-        CHECK(!why.empty() && memcmp(V + b->a.visMapSite, mapBefore, 16) == 0);
-        const std::string hw = HullRefreshInstall();
-        printf("  hull refresh with %s's addresses: %s\n", all[i].version, hw.c_str());
-        CHECK(!hw.empty() && memcmp(V + b->a.visHullSite, hullBefore, 16) == 0);
+        if (!sameMap) {
+            const std::string why = MapObjectsInstall();
+            printf("  map objects with %s's addresses: %s\n", all[i].version, why.c_str());
+            CHECK(!why.empty() && memcmp(V + b->a.visMapSite, mapBefore, 16) == 0);
+        }
+        if (!sameHull) {
+            const std::string hw = HullRefreshInstall();
+            printf("  hull refresh with %s's addresses: %s\n", all[i].version, hw.c_str());
+            CHECK(!hw.empty() && memcmp(V + b->a.visHullSite, hullBefore, 16) == 0);
+        }
     }
     CompatTestReset(b->version);
 }

@@ -1,7 +1,7 @@
 // Guarded access to the DCS DX11Renderer. Every engine call in this project goes through here.
 // Behaviour of each function was verified by disassembly for DCS 2.9.25.21123 and checked again for
-// 2.9.31.29434, 2.9.32.30490 and 2.9.33.31054 (docs/FINDINGS.md, "Port to DCS 2.9.31.29434", "Port to DCS 2.9.32.30490",
-// "Port to DCS 2.9.33.31054").
+// 2.9.31.29434, 2.9.32.30490, 2.9.33.31054 and 2.9.34.31370 (docs/FINDINGS.md, "Port to DCS 2.9.31.29434", "Port to DCS 2.9.32.30490",
+// "Port to DCS 2.9.33.31054", "Port to DCS 2.9.34.31370").
 #pragma once
 
 #include <windows.h>
@@ -13,7 +13,7 @@ namespace lsodiag {
 // The DCS builds and every address in them: dcs_build.h (tools/dcs_builds.py). Every patch refuses to install
 // unless the compatibility check (compat.h) accepted the running build.
 
-// Offsets inside DX11Renderer / DX11 texture objects, established by disassembly (same in 2.9.25, 2.9.31, 2.9.32 and 2.9.33):
+// Offsets inside DX11Renderer / DX11 texture objects, established by disassembly (same in 2.9.25, 2.9.31, 2.9.32, 2.9.33 and 2.9.34):
 //   DX11Renderer::getDevice        -> *(this + 0x28)
 //   DX11Renderer::getDeviceContext -> *(this + 0x30)
 //   DX11Renderer::copyTexture uses *(texture + 0x88) as the ID3D11Resource* for CopyResource

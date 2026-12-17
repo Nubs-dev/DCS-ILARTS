@@ -6,7 +6,7 @@ in the mission - you never have to go to the LSO platform. Records every approac
 named after the pilot, the recovery case and the LSO's grade; has an instant replay, a black box that
 keeps the minutes before a mishap, and can stream the picture to an RTMP server.
 
-Needs: DCS World 2.9.33.31054, 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module, Windows 10 or 11, and the Microsoft Edge
+Needs: DCS World 2.9.34.31370, 2.9.33.31054, 2.9.32.30490 or 2.9.31.29434 with the Supercarrier module, Windows 10 or 11, and the Microsoft Edge
 WebView2 Runtime, which Windows 11 (and an up-to-date Windows 10) already has. ILARTS's window is built on
 it. Without it, ILARTS does not open: it says the runtime is missing and offers Microsoft's download page,
 https://developer.microsoft.com/microsoft-edge/webview2/ (install the "Evergreen Bootstrapper").

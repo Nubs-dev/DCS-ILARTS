@@ -1,7 +1,7 @@
 // Opt-in engine probe + Lua 5.1 module entry point (luaopen_ILARTS).
 //
 // This is the only file that calls DCS engine code. It calls exactly three DX11Renderer
-// methods whose behaviour was verified by disassembly for DCS 2.9.25 and again for 2.9.31, 2.9.32 and 2.9.33 (docs/FINDINGS.md):
+// methods whose behaviour was verified by disassembly for DCS 2.9.25 and again for 2.9.31, 2.9.32, 2.9.33 and 2.9.34 (docs/FINDINGS.md):
 //
 //   bool        isRenderTargetExists(const char* name)  - name lookup; releases its own reference
 //   const char* getResourcesList()                      - text listing of the texture manager;
@@ -13,7 +13,7 @@
 //     dx11backend.dll (so the object really is a DX11Renderer, primary base).
 //   * Each method's exported address must occupy a slot in that vtable (so the export is the
 //     implementation this object dispatches to).
-//   * bin-mt is accepted: in 2.9.31.29434, 2.9.32.30490 and 2.9.33.31054 (as in 2.9.25) its modules are byte-identical to bin.
+//   * bin-mt is accepted: in 2.9.31.29434, 2.9.32.30490, 2.9.33.31054 and 2.9.34.31370 (as in 2.9.25) its modules are byte-identical to bin.
 //   * Calls run inside SEH; any exception disables all further engine calls for the session.
 //
 // Nothing here runs at load time. The Lua functions run on whatever thread DCS calls the
